@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Handoff note",
+    "description": "A sticky-note handoff for long tasks: the task state is written as a structured note and carried in every request, so work continues after compression or a context reset.",
+    "detail": "docs/DETAIL.md"
+  }
+}

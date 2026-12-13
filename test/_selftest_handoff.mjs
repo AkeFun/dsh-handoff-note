@@ -1,0 +1,701 @@
+// 便签纸纯函数自检：在插件目录里跑 `node test/_selftest_handoff.mjs`
+// （没装 node 时用 DSH 自带 Electron：$env:ELECTRON_RUN_AS_NODE=1; & "DeepSeek Harness.exe" test/_selftest_handoff.mjs）
+import {
+  archivePointer,
+  checkCompleteness,
+  completenessLine,
+  createNoteStore,
+  describeActivity,
+  describeNote,
+  effectiveMaxChars,
+  exportNote,
+  foldActivity,
+  foldNote,
+  mergeNote,
+  normalizeConfig,
+  normalizeWrite,
+  parseImportedNote,
+  qualityLine,
+  reminderCooldown,
+  reminderFor,
+  reminderKind,
+  renderActivity,
+  renderNote,
+  sacReminderFor,
+  scoreNote,
+  shrinkWarning,
+  validateWrite,
+} from '../lib/handoff.js'
+import { assembleRebuild, decideNoteGate, DEFAULT_REQUIRE_NOTE_MAX_SKIPS, firstUserText, lastAssistantText } from '../lib/window.js'
+import { describeTelemetry } from '../index.js'
+
+let failures = 0
+const check = (name, condition, extra = '') => {
+  if (condition) {
+    console.log(`ok   ${name}`)
+  } else {
+    failures += 1
+    console.log(`FAIL ${name} ${extra}`)
+  }
+}
+
+const write = (extra = {}) => JSON.stringify({
+  action: 'write',
+  task_goal: '把登录页改成新设计',
+  established_facts: ['src/login.tsx:12 用旧组件', 'npm test 通过'],
+  changes: [
+    { what: 'src/login.tsx 换用 LoginForm v2', status: 'verified' },
+    'src/auth.ts 加 token 刷新',
+  ],
+  dead_ends: ['不要用 localStorage：因为需求要求 httpOnly cookie'],
+  next_plan: ['补 e2e 用例', '更新文档'],
+  immediate_next_step: '跑 npx playwright test login.spec.ts',
+  read_pointers: ['src/login.tsx#L1-L80'],
+  state_snapshot: ['branch=feat/login-v2'],
+  ...extra,
+})
+
+const events = [
+  { seq: 10, type: 'tool/call', data: { name: 'handoff_note', callId: 'c1', turn: 1, arguments: write() } },
+  { seq: 11, type: 'tool/result', data: { turn: 1, message: { toolCallId: 'c1', isError: false } } },
+  // 结构不成立的一次写入（空目标）：折叠时必须跳过，不能留下半张便签
+  { seq: 12, type: 'tool/call', data: { name: 'handoff_note', callId: 'c2', turn: 1, arguments: JSON.stringify({ action: 'write', task_goal: '', immediate_next_step: '' }) } },
+  { seq: 13, type: 'tool/result', data: { turn: 1, message: { toolCallId: 'c2', isError: true } } },
+  // 别的工具与 status 动作都不改状态
+  { seq: 14, type: 'tool/call', data: { name: 'other_tool', callId: 'c3', turn: 1, arguments: '{}' } },
+  { seq: 15, type: 'tool/call', data: { name: 'handoff_note', callId: 'c4', turn: 1, arguments: JSON.stringify({ action: 'status' }) } },
+  // isError 的写入也不算
+  { seq: 16, type: 'tool/call', data: { name: 'handoff_note', callId: 'c5', turn: 1, arguments: write({ state_snapshot: ['should-not-appear'] }) } },
+  { seq: 17, type: 'tool/result', data: { turn: 1, message: { toolCallId: 'c5', isError: true } } },
+]
+
+const folded = foldNote(events)
+check('折叠出便签', Boolean(folded.note))
+check('revision 只数有效写入', folded.revision === 1, `revision=${folded.revision}`)
+check('updatedSeq 指向写入事件', folded.updatedSeq === 10, `updatedSeq=${folded.updatedSeq}`)
+check('字符串改动补 status=unverified', folded.note.changes[1].status === 'unverified')
+check('失败的写入被跳过', !folded.note.stateSnapshot.includes('should-not-appear'))
+check('便签 id 为空时不影响渲染', folded.note.noteId === '')
+
+const cfg = normalizeConfig({})
+check('默认水位 80%', cfg.pressureThreshold === 0.8)
+check('默认上限 3000 字', cfg.maxNoteChars === 3000)
+check('D3 默认窗口比例 10%', cfg.maxNoteRatio === 0.1, `ratio=${cfg.maxNoteRatio}`)
+check('D8 默认策略 eocc', cfg.strategy === 'eocc')
+check('越界配置回落', normalizeConfig({ pressureThreshold: 9, maxNoteChars: 1 }).pressureThreshold === 0.99)
+check('非法配置回落', normalizeConfig({ pressureThreshold: 'abc' }).pressureThreshold === 0.8)
+check('D8 strategy:sac 生效', normalizeConfig({ strategy: 'sac' }).strategy === 'sac')
+check('D8 非法 strategy 回落 eocc', normalizeConfig({ strategy: 'xx' }).strategy === 'eocc')
+const lim = effectiveMaxChars(cfg)
+
+const tooBig = validateWrite({
+  action: 'write',
+  task_goal: 'g',
+  immediate_next_step: 'n',
+  established_facts: Array.from({ length: 400 }, (_, i) => `事实行${i}`),
+}, cfg)
+check('超上限拒绝写入', tooBig.note === null && tooBig.problems.length === 1, JSON.stringify(tooBig.problems))
+check('缺字段提示', validateWrite({ action: 'write' }, cfg).problems.length >= 2)
+
+// --- D1 完整性：硬 3 项 + 软 4 项 -------------------------------------------
+{
+  // V6：首次写入允许没有事实；便签一旦存在、并集后仍无事实就是硬伤。
+  const firstEmpty = validateWrite({ action: 'write', task_goal: 'g', immediate_next_step: 'run x' }, cfg, lim)
+  check('V6 首次写入无事实→保存成功',
+    Boolean(firstEmpty.note) && firstEmpty.problems.length === 0, JSON.stringify(firstEmpty.problems))
+  check('V6 首次写入提示「起始便签」',
+    firstEmpty.warnings.join().includes('起始便签') && firstEmpty.warnings.join().includes('完整性 3/7'),
+    JSON.stringify(firstEmpty.warnings))
+  const secondStillEmpty = validateWrite(
+    { action: 'write', task_goal: 'g2', immediate_next_step: 'run y' },
+    cfg,
+    lim,
+    { previous: firstEmpty.note },
+  )
+  check('V6 已有便签且并集后仍无事实→拒绝',
+    secondStillEmpty.note === null && secondStillEmpty.problems.some((line) => line.includes('established_facts')),
+    JSON.stringify(secondStillEmpty.problems))
+  const partial = validateWrite({
+    action: 'write',
+    task_goal: 'g',
+    immediate_next_step: 'run npx test',
+    established_facts: ['npm test 通过'],
+  }, cfg, lim)
+  check('D1 有事实缺软项→保存成功', Boolean(partial.note))
+  check('D1 软项缺失返回完整性提示',
+    partial.warnings.some((line) => line.includes('完整性 3/7')) && partial.warnings.join().includes('死路'),
+    JSON.stringify(partial.warnings))
+  const badPointer = validateWrite({
+    action: 'write',
+    task_goal: 'g',
+    immediate_next_step: 'run t',
+    established_facts: ['a=1'],
+    read_pointers: ['看看登录相关代码'],
+  }, cfg, lim)
+  check('D1 指针不可回捞→提示但保存',
+    Boolean(badPointer.note) && badPointer.warnings.join().includes('不可回捞'),
+    JSON.stringify(badPointer.warnings))
+  check('D1 完整便签不再提示完整性',
+    validateWrite(JSON.parse(write()), cfg, lim).warnings.every((line) => !line.includes('完整性')),
+    JSON.stringify(validateWrite(JSON.parse(write()), cfg, lim).warnings))
+  check('D1 checkCompleteness 空便签不抛异常并返回 0/7', checkCompleteness(null).score === 0 && checkCompleteness(null).total === 7)
+  check('D1 completenessLine 渲染缺失项', completenessLine(checkCompleteness(null)).includes('完整性 0/7'))
+}
+
+const rendered = renderNote(folded.note, {
+  maxChars: 2000,
+  revision: folded.revision,
+  updatedSeq: folded.updatedSeq,
+  archivePointer: archivePointer('ses_abc', 10),
+})
+check('渲染含目标', rendered.includes('把登录页改成新设计'))
+check('渲染含下一步', rendered.includes('跑 npx playwright test login.spec.ts'))
+check('渲染含归档指针', rendered.includes('dsh-session:ses_abc#seq=10'))
+check('渲染含死路', rendered.includes('httpOnly cookie'))
+
+// D5 段首四行（装配清单）：任何 cap 下都完整出现
+{
+  const headerAtTiny = renderNote(folded.note, { maxChars: 400, revision: 9, updatedSeq: 99 })
+  const lines = [
+    '## 便签纸 · 交接快照',
+    '不是新的用户消息',
+    '以系统提示中的任务段为准',
+    '按下方指针回捞归档',
+  ]
+  check('D5 段首四行在极小 cap 下完整出现', lines.every((line) => headerAtTiny.includes(line)), headerAtTiny.slice(0, 80))
+  check('D5 段首在最前面（先于分组被裁）', headerAtTiny.startsWith('## 便签纸 · 交接快照'))
+  check('D5 段总长度仍受 cap 约束', headerAtTiny.length <= 460, `len=${headerAtTiny.length}`)
+}
+
+// 超预算：目标与下一步必须保留，列表被截掉并注明
+const longRenderNote = {
+  ...folded.note,
+  facts: Array.from({ length: 60 }, (_, i) => `很长的已确认事实第${i}条：src/some/deep/path/file${i}.ts:123 的确切取值与报错原文`),
+  nextPlan: Array.from({ length: 30 }, (_, i) => `计划第${i}步：具体命令 npx test --filter case-${i}`),
+}
+const tiny = renderNote(longRenderNote, { maxChars: 700, revision: 3, updatedSeq: 42 })
+check('超预算仍保留目标', tiny.includes('把登录页改成新设计'))
+check('超预算仍保留下一步', tiny.includes('跑 npx playwright test login.spec.ts'))
+check('超预算不超硬上限太多', tiny.length <= 760, `len=${tiny.length}`)
+check('超预算注明归档', tiny.includes('归档'))
+
+const state = { note: null, revision: 0, updatedSeq: null, updatedTurn: 0 }
+check('没便签+高水位→写便签提醒', String(reminderFor({ state, ratio: 0.85, config: cfg, turn: 5, goalCompleted: false })).includes('还没有交接便签'))
+check('没便签+低水位+轮次够→兜底提醒', String(reminderFor({ state, ratio: 0.3, config: cfg, turn: 7, goalCompleted: false })).includes('已经跑了 7 轮'))
+check('没便签+低水位+轮次不够→不提醒', reminderFor({ state, ratio: 0.3, config: cfg, turn: 2, goalCompleted: false }) === null)
+const freshState = { ...folded, updatedTurn: 9 }
+check('有便签+刚更新+低水位→不提醒', reminderFor({ state: freshState, ratio: 0.5, config: cfg, turn: 9, goalCompleted: false }) === null)
+check('有便签+高水位→更新提醒', String(reminderFor({ state: freshState, ratio: 0.9, config: cfg, turn: 9, goalCompleted: false })).includes('更新便签'))
+const staleState = { ...folded, updatedTurn: 5 }
+const staleBody = String(reminderFor({ state: staleState, ratio: 0.5, config: cfg, turn: 12, goalCompleted: false }))
+check('便签久未更新+低水位→轮次提醒', staleBody.includes('没更新'), staleBody.slice(0, 60))
+check('提醒可附带自动记录', String(reminderFor({ state: staleState, ratio: 0.5, config: cfg, turn: 12, goalCompleted: false, activityText: '本阶段自动记录' })).includes('本阶段自动记录'))
+check('D8 sac 文案（无便签）', sacReminderFor({ state, turn: 3 }).includes('还没有交接便签'))
+check('D8 sac 文案（有便签）', sacReminderFor({ state: freshState, turn: 12 }).includes('刚完成一步工具动作'))
+
+const cleared = foldNote([...events, { seq: 18, type: 'tool/call', data: { name: 'handoff_note', callId: 'c6', turn: 2, arguments: JSON.stringify({ action: 'clear' }) } }])
+check('clear 后没有便签', cleared.note === null)
+check('clear 计入 revision', cleared.revision === 2, `revision=${cleared.revision}`)
+
+// 缓存：同一 events 引用不重复折叠，追加后自动失效
+const store = createNoteStore()
+const fakeSession = { id: 'ses_abc', events }
+const first = store.read(fakeSession)
+const second = store.read(fakeSession)
+check('同一快照复用缓存', first === second)
+check('R1 store 缓存键只看事件（不再按上限分叉）', store.read(fakeSession) === first)
+fakeSession.events = [...events, { seq: 18, type: 'tool/call', data: { name: 'handoff_note', callId: 'c6', turn: 2, arguments: JSON.stringify({ action: 'clear' }) } }]
+const third = store.read(fakeSession)
+check('追加事件后重新折叠', third.note === null && third.revision === 2)
+check('describeNote 有摘要', describeNote(folded, 'ses_abc').includes('下一步'))
+check('describeNote 带质量行', describeNote(folded, 'ses_abc').includes('质量 5/5'), describeNote(folded, 'ses_abc'))
+
+// 忽略“正在执行的这次调用”：DSH 在 execute 前就写了 tool/call，clear 必须能看见清空前的便签
+const withSelfClear = [...events, { seq: 19, type: 'tool/call', data: { name: 'handoff_note', callId: 'c7', turn: 2, arguments: JSON.stringify({ action: 'clear' }) } }]
+const ignoringSelf = foldNote(withSelfClear, { ignoreCallId: 'c7' })
+check('忽略自己的 clear 后便签仍在', Boolean(ignoringSelf.note))
+check('忽略自己的 clear 后不计数', ignoringSelf.revision === folded.revision, `revision=${ignoringSelf.revision}`)
+const selfSession = { id: 'ses_self', events: withSelfClear }
+check('store.read 支持忽略 callId', Boolean(store.read(selfSession, 'c7').note))
+check('store.read 不带忽略时已清空', store.read(selfSession).note === null)
+
+// 跨会话继承：export 出的文档形状可以原样 import 回来
+const exported = exportNote(folded.note)
+check('export 输出文档形状', exported && exported.task_goal === folded.note.taskGoal)
+check('export 的 changes 是 {what,status} 数组', Array.isArray(exported.changes) && exported.changes[0].status === 'verified')
+check('export 没有内部驼峰字段', exported.facts === undefined && exported.established_facts !== undefined)
+const importEvents = [
+  ...events,
+  { seq: 20, type: 'tool/call', data: { name: 'handoff_note', callId: 'c8', turn: 2, arguments: JSON.stringify({ action: 'import', note: exported }) } },
+]
+const imported = foldNote(importEvents)
+check('import 折叠出便签', Boolean(imported.note) && imported.note.taskGoal === folded.note.taskGoal)
+check('import 只计一次（覆盖前一张）', imported.revision === folded.revision + 1, `revision=${imported.revision}`)
+check('import 标记来源', imported.imported === true)
+check('import 后 describeNote 说明来源', describeNote(imported, 'ses_x').includes('从其他会话导入'))
+const importAsJsonText = foldNote([
+  { seq: 21, type: 'tool/call', data: { name: 'handoff_note', callId: 'c9', arguments: JSON.stringify({ action: 'import', note: JSON.stringify(exported) }) } },
+])
+check('note 传 JSON 文本也能 import', Boolean(importAsJsonText.note) && importAsJsonText.imported === true)
+check('无 note 的 import 被跳过', foldNote([
+  { seq: 22, type: 'tool/call', data: { name: 'handoff_note', callId: 'c10', arguments: JSON.stringify({ action: 'import' }) } },
+]).note === null)
+check('parseImportedNote 接受 JSON 文本', Boolean(parseImportedNote({ note: JSON.stringify(exported) }).source))
+check('parseImportedNote 拒绝坏 JSON', parseImportedNote({ note: '{not json' }).source === null)
+check('exportNote(null) 为空', exportNote(null) === null)
+const importedStore = createNoteStore()
+check('store 读 import 状态', importedStore.read({ id: 's', events: importEvents }).imported === true)
+
+// 自动记录：从事件里汇总最近几轮的工具成功/失败（「成功记录、失败总结」自动那一半）
+const activityEvents = [
+  { seq: 30, type: 'tool/call', data: { name: 'read', callId: 'a1', turn: 3 } },
+  { seq: 31, type: 'tool/result', data: { turn: 3, message: { toolCallId: 'a1', isError: false } } },
+  { seq: 32, type: 'tool/call', data: { name: 'bash', callId: 'a2', turn: 4 } },
+  { seq: 33, type: 'tool/result', data: { turn: 4, message: { toolCallId: 'a2', isError: true, content: [{ type: 'text', text: 'exit code 1\nnpm ERR missing script' }] } } },
+  { seq: 34, type: 'tool/call', data: { name: 'read', callId: 'a3', turn: 5 } },
+  { seq: 35, type: 'tool/result', data: { turn: 5, message: { toolCallId: 'a3', isError: false } } },
+]
+const activity = foldActivity(activityEvents)
+check('自动记录统计成功次数', activity.okCount === 2, `okCount=${activity.okCount}`)
+check('自动记录统计失败次数', activity.failCount === 1, `failCount=${activity.failCount}`)
+check('自动记录带失败首行', activity.failures[0].message.includes('exit code 1'))
+check('自动记录按轮分组', activity.turns.length === 3, `turns=${activity.turns.length}`)
+check('渲染成功汇总', renderActivity(activity).includes('成功 2 次') && renderActivity(activity).includes('read×2'))
+check('渲染失败汇总', renderActivity(activity).includes('失败 1 次') && renderActivity(activity).includes('bash'))
+check('空活动不渲染', renderActivity(foldActivity([])) === '')
+check('describeActivity 有摘要', describeActivity(activity).includes('成功 2 次'))
+check('updatedTurn 记录所在轮次', foldNote([{ seq: 40, type: 'tool/call', data: { name: 'handoff_note', callId: 't1', turn: 7, arguments: write() } }]).updatedTurn === 7)
+
+// --- R1 折叠不追溯判容量；拒绝通道走 isError -------------------------------
+{
+  const overLong = { action: 'write', task_goal: 'g', immediate_next_step: 'run t', established_facts: ['x'.repeat(4000)] }
+  const overLongEvents = [{ seq: 50, type: 'tool/call', data: { name: 'handoff_note', callId: 'cap1', arguments: JSON.stringify(overLong) } }]
+  check('R1 折叠不追溯判容量（同段历史换窗口结果不变）', Boolean(foldNote(overLongEvents).note))
+  check('R1 被拒绝的写入（isError）不折叠', foldNote([
+    ...overLongEvents,
+    { seq: 51, type: 'tool/result', data: { message: { toolCallId: 'cap1', isError: true } } },
+  ]).note === null)
+  const rejected = validateWrite(overLong, cfg, { maxChars: 3000, label: '上限 3000 字' })
+  check('R1 超限校验被拒绝（调用方据此返回 isError）',
+    rejected.note === null && rejected.problems.length === 1 && rejected.problems[0].includes('超过上限'))
+  check('R1 折叠两次结果一致', JSON.stringify(foldNote(overLongEvents).note) === JSON.stringify(foldNote(overLongEvents).note))
+}
+
+// --- R3 write 返回的是并集后的生效便签 --------------------------------------
+{
+  const beforeArgs = { action: 'write', task_goal: 'g', immediate_next_step: 'step one', established_facts: ['f1', 'f2'], dead_ends: ['d1'] }
+  const afterArgs = { action: 'write', task_goal: 'g', immediate_next_step: 'step two', established_facts: ['f3'] }
+  const before = validateWrite(beforeArgs, cfg, lim)
+  const after = validateWrite(afterArgs, cfg, lim, { previous: before.note })
+  check('R3 校验返回并集后的便签', after.note && after.note.facts.length === 3, JSON.stringify(after.note?.facts))
+  check('R3 容量算在生效便签上', after.chars === JSON.stringify(after.note).length)
+  check('R3 next 仍是这次传进来的原始便签', after.next.facts.length === 1)
+}
+
+// --- D2 默认并集（稳定字段并集、易变字段替换）-------------------------------
+{
+  const n1 = { action: 'write', task_goal: 'g1', immediate_next_step: 'step one', established_facts: ['f1', 'f2', 'f3'], dead_ends: ['d1'], read_pointers: ['a.ts#L1'], constraints: ['c1'], next_plan: ['p1'] }
+  const n2 = { action: 'write', task_goal: 'g2', immediate_next_step: 'step two', established_facts: ['f4'], dead_ends: ['d2'] }
+  const v1 = validateWrite(n1, cfg, lim)
+  const v2 = validateWrite(n2, cfg, lim, { previous: v1.note })
+  check('D2 默认并集：3 旧 + 1 新 = 4，旧在前',
+    JSON.stringify(v2.note.facts) === JSON.stringify(['f1', 'f2', 'f3', 'f4']), JSON.stringify(v2.note?.facts))
+  check('D2 死路/指针/约束也并集',
+    v2.note.deadEnds.join() === 'd1,d2' && v2.note.readPointers.includes('a.ts#L1') && v2.note.constraints.includes('c1'),
+    JSON.stringify({ d: v2.note.deadEnds, r: v2.note.readPointers, c: v2.note.constraints }))
+  check('D2 易变字段整张替换', v2.note.taskGoal === 'g2' && v2.note.nextPlan.length === 0)
+  const replaced = validateWrite({ ...n2, mode: 'replace' }, cfg, lim, { previous: v1.note })
+  check('D2 mode:replace 清空旧条目', JSON.stringify(replaced.note.facts) === JSON.stringify(['f4']), JSON.stringify(replaced.note?.facts))
+  const explicitMerge = validateWrite({ ...n2, mode: 'merge' }, cfg, lim, { previous: v1.note })
+  check('D2 mode:merge 与默认等价', JSON.stringify(explicitMerge.note.facts) === JSON.stringify(v2.note.facts))
+  const unionEvents = [
+    { seq: 90, type: 'tool/call', data: { name: 'handoff_note', callId: 'u1', turn: 1, arguments: JSON.stringify(n1) } },
+    { seq: 91, type: 'tool/call', data: { name: 'handoff_note', callId: 'u2', turn: 2, arguments: JSON.stringify(n2) } },
+  ]
+  const foldA = foldNote(unionEvents)
+  const foldB = foldNote(unionEvents)
+  check('D2 折叠默认即并集（旧事件没有 mode 字段）', foldA.note.facts.length === 4, `facts=${foldA.note?.facts.length}`)
+  check('D2 同一事件序列折叠两次一致（确定性）', JSON.stringify(foldA.note) === JSON.stringify(foldB.note))
+  const replaceEvents = [
+    ...unionEvents,
+    { seq: 92, type: 'tool/call', data: { name: 'handoff_note', callId: 'u3', turn: 3, arguments: JSON.stringify({ ...n2, mode: 'replace' }) } },
+  ]
+  check('D2 折叠时 mode:replace 只剩本次', foldNote(replaceEvents).note.facts.join() === 'f4')
+  const reimported = foldNote([
+    ...unionEvents,
+    { seq: 92, type: 'tool/call', data: { name: 'handoff_note', callId: 'u3', turn: 3, arguments: JSON.stringify({ action: 'import', note: exportNote(foldA.note) }) } },
+  ])
+  check('D2 export→import 并集结果不重复', reimported.note.facts.length === 4, `facts=${reimported.note.facts.length}`)
+  check('D2 mergeNote 纯函数（不改入参）', (() => {
+    const leftNote = { facts: ['a'], deadEnds: ['x'], readPointers: ['p'], constraints: ['c'], taskGoal: 'L', changes: [], nextPlan: [], immediateNextStep: 'n', stateSnapshot: [] }
+    const rightNote = { facts: ['b'], deadEnds: [], readPointers: [], constraints: [], taskGoal: 'R', changes: [], nextPlan: [], immediateNextStep: 'n2', stateSnapshot: [] }
+    const combined = mergeNote(leftNote, rightNote)
+    return String(combined.facts) === 'a,b' && String(leftNote.facts) === 'a' && String(rightNote.facts) === 'b'
+  })())
+}
+
+// --- D3 容量回到窗口 10% ----------------------------------------------------
+{
+  const eff8k = effectiveMaxChars(cfg, 8000)
+  check('D3 8K×10%=800', eff8k.maxChars === 800, `maxChars=${eff8k.maxChars}`)
+  check('D3 16K×10%=1600', effectiveMaxChars(cfg, 16000).maxChars === 1600)
+  check('D3 32K×10%=3200 被 3000 硬上限截住', effectiveMaxChars(cfg, 32000).maxChars === 3000)
+  check('D3 文案不再出现 12%', !eff8k.label.includes('12%') && eff8k.label.includes('10%'), eff8k.label)
+  check('D3 窗口未知回落硬上限', effectiveMaxChars(cfg, undefined).maxChars === 3000 && effectiveMaxChars(cfg, undefined).label.includes('硬上限'))
+}
+
+// --- D4 质量 5 维评分 ------------------------------------------------------
+{
+  const good = validateWrite(JSON.parse(write()), cfg, lim).note
+  const goodScore = scoreNote(good)
+  check('D4 设计示例便签 5/5', goodScore.score === 5 && goodScore.missing.length === 0, JSON.stringify(goodScore))
+  const weak = scoreNote({ ...good, immediateNextStep: '继续排查' })
+  check('D4 可执行性弱→不满分且点名', weak.score <= 4 && weak.missing.includes('可执行性'), JSON.stringify(weak))
+  check('D4 空便签 0/5 不抛异常', scoreNote(null).score === 0 && scoreNote(null).total === 5)
+  check('D4 qualityLine 渲染缺项', qualityLine(weak).includes('质量') && qualityLine(weak).includes('可执行性'), qualityLine(weak))
+}
+
+// --- D6 state_snapshot 接受 KV 对象 ---------------------------------------
+{
+  const kv = normalizeWrite({
+    action: 'write',
+    task_goal: 'g',
+    immediate_next_step: 'x',
+    established_facts: ['f'],
+    state_snapshot: { timeout_ms: 1000, pool_size: 50, nested: { a: 1 }, empty: null },
+  })
+  check('D6 KV 展开成 k=v 且按 key 排序',
+    JSON.stringify(kv.note.stateSnapshot) === JSON.stringify(['nested={"a":1}', 'pool_size=50', 'timeout_ms=1000']),
+    JSON.stringify(kv.note.stateSnapshot))
+  const arr = normalizeWrite({ action: 'write', task_goal: 'g', immediate_next_step: 'x', established_facts: ['f'], state_snapshot: ['b=2', 'a=1'] })
+  check('D6 数组形式行为不变', arr.note.stateSnapshot.join() === 'b=2,a=1')
+  check('D6 export 输出字符串数组', Array.isArray(exportNote(kv.note).state_snapshot))
+  const kvFolded = foldNote([
+    { seq: 95, type: 'tool/call', data: { name: 'handoff_note', callId: 'k1', arguments: JSON.stringify({ action: 'write', task_goal: 'g', immediate_next_step: 'x', established_facts: ['f'], state_snapshot: { pool_size: 50 } }) } },
+  ])
+  const kvRound = foldNote([
+    { seq: 96, type: 'tool/call', data: { name: 'handoff_note', callId: 'k2', arguments: JSON.stringify({ action: 'import', note: exportNote(kvFolded.note) }) } },
+  ])
+  check('D6 export→import 条目不丢不重', JSON.stringify(kvRound.note.stateSnapshot) === JSON.stringify(['pool_size=50']))
+}
+
+// --- D7 最小验收埋点（遥测格式）-------------------------------------------
+{
+  const line = describeTelemetry({
+    writes: 3,
+    imports: 1,
+    clears: 0,
+    rejected: 2,
+    reminderResponded: 9,
+    reminders: { goal: 0, urgent: 0, turn: 12, pressure: 0, stale: 0, sac: 0 },
+    noteCharsRecent: [1000, 1200],
+    scoreRecent: [4, 4, 3, 4, 4],
+  })
+  check('D7 含提醒响应率', line.includes('12 次提醒 / 9 次随后写入（75%）'), line)
+  check('D7 含质量均值', line.includes('质量均值 3.8/5'), line)
+  const empty = describeTelemetry({ writes: 0, imports: 0, clears: 0, rejected: 0, reminderResponded: 0, reminders: {}, noteCharsRecent: [], scoreRecent: [] })
+  check('D7 无数据时不除零', empty.includes('（—）') && empty.includes('质量均值 —/5'), empty)
+}
+
+// --- 旧用例回归：缩水警告 / goal_done / 截断顺序 ---------------------------
+{
+  const mergeFirstArgs = { action: 'write', task_goal: 'g1', immediate_next_step: 'x', established_facts: ['a', 'b'], dead_ends: ['dead-x'], read_pointers: ['p1'] }
+  const mergeSecondArgs = { action: 'write', task_goal: 'g2', immediate_next_step: 'y', established_facts: ['b', 'c'], dead_ends: ['dead-y'], read_pointers: ['p2'] }
+  const mergeFirst = validateWrite(mergeFirstArgs, cfg, lim).note
+  const mergeSecond = validateWrite(mergeSecondArgs, cfg, lim).note
+  const mergedNote = mergeNote(mergeFirst, mergeSecond)
+  check('merge 事实并集且旧在前', JSON.stringify(mergedNote.facts) === JSON.stringify(['a', 'b', 'c']), JSON.stringify(mergedNote.facts))
+  check('merge 其余字段整张替换', mergedNote.taskGoal === 'g2' && mergedNote.immediateNextStep === 'y')
+  check('缩水警告丢掉事实', shrinkWarning(mergeFirst, mergeSecond).includes('丢掉了上一版') && shrinkWarning(mergeFirst, mergeSecond).includes('已确认事实'))
+  check('无缩水不提示', shrinkWarning(mergeFirst, { ...mergeSecond, facts: ['a', 'b'], deadEnds: ['dead-x'] }) === '')
+  check('死路缩水也提示', shrinkWarning(mergeFirst, { ...mergeSecond, facts: ['a', 'b'], deadEnds: [] }).includes('死路'))
+
+  const goalArgs = { action: 'write', task_goal: 'g', immediate_next_step: 'x', established_facts: ['f'], goal_done: true }
+  const goalNote = validateWrite(goalArgs, cfg, lim).note
+  check('goal_done 解析', goalNote.goalDone === true)
+  const goalFolded = foldNote([{ seq: 70, type: 'tool/call', data: { name: 'handoff_note', callId: 'g1', arguments: JSON.stringify(goalArgs) } }])
+  check('goal_done 折叠保留', goalFolded.note.goalDone === true)
+  check('export 含 goal_done', exportNote(goalFolded.note).goal_done === true)
+  const goalImported = foldNote([{ seq: 71, type: 'tool/call', data: { name: 'handoff_note', callId: 'g2', arguments: JSON.stringify({ action: 'import', note: exportNote(goalFolded.note) }) } }])
+  check('import 还原 goal_done', goalImported.note.goalDone === true)
+
+  const emptyState = { note: null, revision: 0, updatedTurn: 0 }
+  check('无便签近水位→urgent', reminderKind({ state: emptyState, ratio: 0.65, config: cfg, turn: 2, goalCompleted: false }) === 'urgent')
+  check('无便签多轮→turn', reminderKind({ state: emptyState, ratio: 0.1, config: cfg, turn: 10, goalCompleted: false }) === 'turn')
+  check('有便签高水位→pressure', reminderKind({ state: { note: mergeFirst, updatedTurn: 10 }, ratio: 0.85, config: cfg, turn: 11, goalCompleted: false }) === 'pressure')
+  check('有便签久未更新→stale', reminderKind({ state: { note: mergeFirst, updatedTurn: 1 }, ratio: 0.2, config: cfg, turn: 9, goalCompleted: false }) === 'stale')
+  check('goal_done→goal 提醒', reminderKind({ state: { note: { ...mergeFirst, goalDone: true }, updatedTurn: 9 }, ratio: 0.2, config: cfg, turn: 10, goalCompleted: true }) === 'goal')
+
+  const trimCfg = normalizeConfig({ maxNoteChars: 1200 })
+  const longArgs = {
+    action: 'write',
+    task_goal: '长任务目标',
+    immediate_next_step: 'run the next command',
+    established_facts: Array.from({ length: 10 }, (_, i) => `fact-${i}-` + 'z'.repeat(50)),
+    dead_ends: ['dead-1' + 'y'.repeat(40), 'dead-2' + 'y'.repeat(40), 'dead-3' + 'y'.repeat(40)],
+    state_snapshot: ['snap-1' + 'q'.repeat(40), 'snap-2' + 'q'.repeat(40), 'snap-3' + 'q'.repeat(40)],
+    changes: [{ what: 'c1' }],
+    next_plan: ['p1'],
+    constraints: ['k1'],
+  }
+  const longNote = validateWrite(longArgs, trimCfg, { maxChars: 1200, label: '上限 1200 字' }).note
+  const longRendered = renderNote(longNote, { maxChars: 1200, revision: 1, updatedSeq: 1, archivePointer: 'dsh-session:s#seq=1' })
+  check('超长渲染保留目标与下一步', longRendered.includes('长任务目标') && longRendered.includes('run the next command'))
+  check('超长渲染优先保留已确认事实', longRendered.includes('fact-0') && longRendered.includes('已确认事实'))
+  check('超长渲染注明截断去向', longRendered.includes('归档') || longRendered.includes('另有'))
+}
+
+// --- V1 完整性按「合并后生效的便签」判（P0）--------------------------------
+{
+  const base = validateWrite({
+    action: 'write',
+    task_goal: 'g',
+    immediate_next_step: 'step one',
+    established_facts: ['f1'],
+    dead_ends: ['d1 因为 X'],
+    next_plan: ['n1'],
+    read_pointers: ['a.ts#L1'],
+    state_snapshot: ['s1=1'],
+  }, cfg, lim).note
+  const inc = validateWrite({
+    action: 'write',
+    task_goal: 'g',
+    immediate_next_step: 'step two',
+    established_facts: ['f2'],
+  }, cfg, lim, { previous: base })
+  check('V1 增量只写事实+下一步→保存成功',
+    Boolean(inc.note) && inc.problems.length === 0, JSON.stringify(inc.problems))
+  check('V1 并集后事实 2 条', inc.note.facts.length === 2, JSON.stringify(inc.note && inc.note.facts))
+  // 并集字段（死路/指针）不再假报缺失；剩余计划/状态快照按 D2 是「易变字段、整张替换」，
+  // 本次没写就是真丢了，软提示保留是对的（V1 验收第 2 条对这两项的预期与 D2 冲突，取 D2）。
+  const incWarnings = inc.warnings.join(' ')
+  check('V1 死路/指针不再假报缺失',
+    !incWarnings.includes('死路') && !incWarnings.includes('已读指针'), incWarnings)
+  check('V1 并集带进来的字段确实在生效便签里',
+    inc.note.deadEnds.includes('d1 因为 X') && inc.note.readPointers.includes('a.ts#L1'),
+    JSON.stringify({ dead: inc.note.deadEnds, ptr: inc.note.readPointers }))
+  check('V1 首次（无上一版）标记 first', inc.first === false
+    && validateWrite({ action: 'write', task_goal: 'g', immediate_next_step: 't' }, cfg, lim).first === true)
+  const droppedByReplace = validateWrite({
+    action: 'write',
+    mode: 'replace',
+    task_goal: 'g',
+    immediate_next_step: 'step three',
+  }, cfg, lim, { previous: base })
+  check('V1 replace 丢光事实→拒绝',
+    droppedByReplace.note === null && droppedByReplace.problems.some((line) => line.includes('established_facts')),
+    JSON.stringify(droppedByReplace.problems))
+
+  // V4#4：合成 isError 的 write 不参与折叠（R1/D1 的前提）
+  const syntheticRejected = [
+    { seq: 200, type: 'tool/call', data: { name: 'handoff_note', callId: 'v1a', turn: 1, arguments: JSON.stringify({ action: 'write', task_goal: 'g', immediate_next_step: 't' }) } },
+    { seq: 201, type: 'tool/result', data: { turn: 1, message: { toolCallId: 'v1a', isError: true, content: [{ type: 'text', text: '未保存' }] } } },
+  ]
+  const rejectedFold = foldNote(syntheticRejected)
+  check('V1 合成 isError 的 write 折叠跳过', rejectedFold.note === null && rejectedFold.revision === 0,
+    `revision=${rejectedFold.revision}`)
+  const acceptedThenRejected = foldNote([
+    { seq: 202, type: 'tool/call', data: { name: 'handoff_note', callId: 'v1b', turn: 1, arguments: JSON.stringify({ action: 'write', task_goal: 'g', immediate_next_step: 't', established_facts: ['f'] }) } },
+    { seq: 203, type: 'tool/result', data: { turn: 1, message: { toolCallId: 'v1b', isError: false } } },
+    ...syntheticRejected.map((event) => ({ ...event, seq: event.seq + 10 })),
+  ])
+  check('V1 被拒的写入不覆盖上一张、不计 revision',
+    acceptedThenRejected.note?.taskGoal === 'g' && acceptedThenRejected.revision === 1,
+    `revision=${acceptedThenRejected.revision}`)
+
+  // V4#7 / V5：并集超限 → 拒绝，报的字数是合并后的字数，文案给「事实摘要」与 replace 两条出路
+  const fatBase = validateWrite({
+    action: 'write',
+    task_goal: 'g',
+    immediate_next_step: 'step one',
+    established_facts: ['x'.repeat(1500)],
+  }, cfg, lim).note
+  const overUnion = validateWrite({
+    action: 'write',
+    task_goal: 'g',
+    immediate_next_step: 'step two',
+    established_facts: ['y'.repeat(1500)],
+  }, cfg, lim, { previous: fatBase })
+  const mergedChars = JSON.stringify(mergeNote(fatBase, {
+    taskGoal: 'g',
+    immediateNextStep: 'step two',
+    facts: ['y'.repeat(1500)],
+    constraints: [],
+    changes: [],
+    deadEnds: [],
+    nextPlan: [],
+    readPointers: [],
+    stateSnapshot: [],
+    goalDone: false,
+    noteId: '',
+  })).length
+  check('V5 并集超限→拒绝且报合并后字数',
+    overUnion.note === null && overUnion.chars === mergedChars && overUnion.problems[0].includes(`便签 ${mergedChars} 字`),
+    `chars=${overUnion.chars} merged=${mergedChars}`)
+  check('V5 拒绝文案给「事实摘要」与 replace 两条出路',
+    overUnion.problems[0].includes('事实摘要') && overUnion.problems[0].includes('mode:"replace"'),
+    overUnion.problems[0])
+}
+
+// --- V2 goal 提醒只念一次、且不遮蔽水位/滚动提醒 ---------------------------
+{
+  const goalState = { note: { goalDone: true, facts: ['f'] }, revision: 1, updatedTurn: 9 }
+  // 第 1 轮：goalPending 命中 → goalCompleted=true
+  check('V2 第一次念 goal', reminderKind({ state: goalState, ratio: 0.2, config: cfg, turn: 10, goalCompleted: true }) === 'goal')
+  // 念完清位后（goalPending 已清）→ goalCompleted=false，同一状态不再念 goal
+  check('V2 念过之后不再念', reminderKind({ state: goalState, ratio: 0.2, config: cfg, turn: 11, goalCompleted: false }) !== 'goal')
+  // 水位/滚动优先：goal 待念也压不住 pressure / stale
+  check('V2 goal 不遮蔽 pressure',
+    reminderKind({ state: goalState, ratio: 0.9, config: cfg, turn: 10, goalCompleted: true }) === 'pressure')
+  check('V2 goal 不遮蔽 stale',
+    reminderKind({ state: { ...goalState, updatedTurn: 1 }, ratio: 0.2, config: cfg, turn: 20, goalCompleted: true }) === 'stale')
+  // 响过一次后水位抬到阈值 → pressure 能恢复
+  check('V2 响过后 pressure 能恢复',
+    reminderKind({ state: goalState, ratio: 0.85, config: cfg, turn: 12, goalCompleted: false }) === 'pressure')
+  check('V2 无便签仍先判 urgent',
+    reminderKind({ state: { note: null }, ratio: 0.65, config: cfg, turn: 2, goalCompleted: true }) === 'urgent')
+}
+
+// --- V4 其余回归：折叠不因窗口变、渲染顺序、KV 稳定 ----------------
+{
+  const sameEvents = [
+    { seq: 210, type: 'tool/call', data: { name: 'handoff_note', callId: 'w1', turn: 1, arguments: JSON.stringify({ action: 'write', task_goal: 'g', immediate_next_step: 't', established_facts: ['f'] }) } },
+  ]
+  // foldNote 已不收容量参数：传不传、传多大都折出同一张（R1 回归）
+  check('V4 同一事件在 24K / 8K 下都折出便签',
+    Boolean(foldNote(sameEvents).note) && Boolean(foldNote(sameEvents, { maxChars: 8000 }).note))
+  check('V4 折叠结果与窗口无关',
+    JSON.stringify(foldNote(sameEvents).note) === JSON.stringify(foldNote(sameEvents, { maxChars: 24000 }).note))
+
+  const trimCfgV4 = normalizeConfig({ maxNoteChars: 1400 })
+  const longV4 = validateWrite({
+    action: 'write',
+    task_goal: '长任务目标',
+    immediate_next_step: 'run the next command',
+    established_facts: Array.from({ length: 8 }, (_, i) => `fact-${i}-` + 'z'.repeat(40)),
+    dead_ends: Array.from({ length: 8 }, (_, i) => `dead-${i}-` + 'y'.repeat(40)),
+  }, trimCfgV4, { maxChars: 1400, label: '上限 1400 字' }).note
+  const trimmed = renderNote(longV4, { maxChars: 1400, revision: 1, updatedSeq: 1 })
+  const factLines = (trimmed.match(/fact-\d/g) || []).length
+  const deadLines = (trimmed.match(/dead-\d/g) || []).length
+  check('V4 超长渲染段首四行完整', trimmed.startsWith('## 便签纸 · 交接快照')
+    && trimmed.includes('不是新的用户消息') && trimmed.includes('按下方指针回捞归档'))
+  check('V4 超长渲染 facts 保留不少于 dead', factLines >= deadLines, `facts=${factLines} dead=${deadLines}`)
+
+  const kvA = normalizeWrite({ action: 'write', task_goal: 'g', immediate_next_step: 'x', established_facts: ['f'], state_snapshot: { b: 2, a: 1 } })
+  const kvB = normalizeWrite({ action: 'write', task_goal: 'g', immediate_next_step: 'x', established_facts: ['f'], state_snapshot: ['b=2', 'a=1'] })
+  check('V4 KV 与数组两种写法归一', kvA.note.stateSnapshot.join() === 'a=1,b=2' && kvB.note.stateSnapshot.join() === 'b=2,a=1')
+  check('V4 KV 顺序稳定（两次一致）',
+    normalizeWrite({ action: 'write', task_goal: 'g', immediate_next_step: 'x', established_facts: ['f'], state_snapshot: { b: 2, a: 1 } }).note.stateSnapshot.join() === 'a=1,b=2')
+}
+
+
+// --- W：换窗重建清单（设计 §6.1 装配：原始任务 / 便签 / 上一轮回复 / 归档指针）-----
+{
+  const note = validateWrite(JSON.parse(write()), cfg, lim).note
+  const built = assembleRebuild({
+    note,
+    firstUserText: '把登录页改成新设计，别动后端',
+    lastReply: '登录页已经换好组件，测试还没跑。',
+    archivePointer: 'dsh-session:ses_x#seq=1234',
+    sessionId: 'ses_x',
+  })
+  check('W 重建段有装配说明（不是新指令）',
+    built.startsWith('## 换窗后的续做说明') && built.includes('不是新的用户消息'))
+  check('W 说明便签在系统提示里（不重复抄整张便签）',
+    built.includes('系统提示') && !built.includes('## 便签纸 · 交接快照'))
+  check('W 带原始任务', built.includes('原始任务：把登录页改成新设计'))
+  check('W 带上一轮最后回复原文', built.includes('上一轮最后回复（原文）') && built.includes('测试还没跑'))
+  check('W 带归档指针', built.includes('dsh-session:ses_x#seq=1234'))
+  check('W 带便签里的回捞指针', built.includes('src/login.tsx#L1-L80'))
+  check('W 同一输入两次一致（确定性）',
+    assembleRebuild({ note, firstUserText: 'a', lastReply: 'b', archivePointer: 'p' })
+      === assembleRebuild({ note, firstUserText: 'a', lastReply: 'b', archivePointer: 'p' }))
+
+  const noNote = assembleRebuild({ note: null, firstUserText: '原始任务一句话', lastReply: '回复', sessionId: 'ses_y' })
+  check('W 没便签时明说要先写一张', noNote.includes('还没有交接便签'))
+  check('W 没便签时用最早的用户原话当原始任务', noNote.includes('原始任务：原始任务一句话'))
+  check('W 没归档指针时退回会话日志', noNote.includes('dsh-session:ses_y'))
+
+  const tight = assembleRebuild({
+    note,
+    firstUserText: 'x'.repeat(2000),
+    lastReply: 'y'.repeat(2000),
+    archivePointer: 'dsh-session:ses_x#seq=9',
+    maxChars: 700,
+  })
+  check('W 预算紧时先删上一轮回复', !tight.includes('上一轮最后回复（原文）'), `len=${tight.length}`)
+  check('W 预算紧时段首四行仍在', tight.startsWith('## 换窗后的续做说明') && tight.includes('不是新的用户消息'))
+  check('W 段长受预算约束', tight.length <= 760, `len=${tight.length}`)
+
+  const messages = [
+    { role: 'user', source: { kind: 'compact-checkpoint' }, content: [{ type: 'text', text: '旧的压缩检查点' }] },
+    { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '真正的原始任务' }] },
+    { role: 'assistant', content: [{ type: 'text', text: '中间回复' }] },
+    { role: 'assistant', content: [{ type: 'text', text: '最后一条回复' }] },
+  ]
+  check('W firstUserText 跳过压缩检查点', firstUserText(messages) === '真正的原始任务', firstUserText(messages))
+  check('W lastAssistantText 取最后一条文本', lastAssistantText(messages) === '最后一条回复')
+  check('W 空输入不抛异常', firstUserText(null) === '' && lastAssistantText(undefined) === '')
+}
+
+
+// --- 审计修复：假指路（便签不在系统提示时附全文）与提醒退避 -------------------
+{
+  const note = validateWrite(JSON.parse(write()), cfg, lim).note
+
+  const inPrompt = assembleRebuild({ note, archivePointer: 'dsh-session:s#seq=1', maxChars: 2000 })
+  check('修 假指路：默认不重复抄便签', !inPrompt.includes('## 便签纸 · 交接快照'))
+  const notInPrompt = assembleRebuild({
+    note,
+    archivePointer: 'dsh-session:s#seq=1',
+    maxChars: 2000,
+    noteInSystemPrompt: false,
+  })
+  check('修 假指路：便签不在系统提示时真的附全文',
+    notInPrompt.includes('## 便签纸 · 交接快照')
+    && notInPrompt.includes('把登录页改成新设计')
+    && notInPrompt.includes('跑 npx playwright test login.spec.ts'),
+    notInPrompt.slice(0, 200))
+  check('修 假指路：文案不再只说「见下方」而不给内容',
+    notInPrompt.includes('全文见下方'))
+  const tinyNote = assembleRebuild({ note, maxChars: 700, noteInSystemPrompt: false, lastReply: 'y'.repeat(500) })
+  check('修 假指路：预算紧时保便签、先删上一轮回复',
+    tinyNote.includes('## 便签纸 · 交接快照') && !tinyNote.includes('上一轮最后回复（原文）'))
+
+  check('退避：0 次未响应=基础冷却', reminderCooldown(cfg, 0, false) === 2)
+  check('退避：2 次仍是基础', reminderCooldown(cfg, 2, false) === 2)
+  check('退避：3 次拉长一档', reminderCooldown(cfg, 3, false) === 4)
+  check('退避：6 次再拉长', reminderCooldown(cfg, 6, false) === 6)
+  check('退避：封顶 12 轮', reminderCooldown(cfg, 999, false) === 12)
+  check('退避：高水位/收尾不退避', reminderCooldown(cfg, 9, true) === 2)
+
+  const staleStateV = { ...folded, updatedTurn: 1 }
+  const quiet = String(reminderFor({ state: staleStateV, ratio: 0.3, config: cfg, turn: 12, goalCompleted: false }))
+  check('退避：少量未响应不啰嗦', !quiet.includes('连续'))
+  const noisy = String(reminderFor({ state: staleStateV, ratio: 0.3, config: cfg, turn: 12, goalCompleted: false, unanswered: 4 }))
+  check('退避：连续未响应时说明节奏', noisy.includes('连续 4 次提醒未写'))
+  check('退避：说明里保留「水位仍会提醒」', noisy.includes('上下文到水位仍会提醒'))
+}
+
+// --- 便签闸门（requireNote，参考 dsh-notes-context「没笔记不许压」）----------------
+{
+  check('闸门：默认不开时直接放行',
+    decideNoteGate({ requireNote: false, hasNote: false, skips: 0 }).action === 'pass')
+  check('闸门：开着但已有便签也放行',
+    decideNoteGate({ requireNote: true, hasNote: true, skips: 2 }).action === 'pass')
+  const first = decideNoteGate({ requireNote: true, hasNote: false, skips: 0, maxSkips: 3 })
+  check('闸门：无便签先推迟一次', first.action === 'defer' && first.skips === 1 && first.max === 3)
+  const third = decideNoteGate({ requireNote: true, hasNote: false, skips: 2, maxSkips: 3 })
+  check('闸门：推迟到第 3 次仍是 defer', third.action === 'defer' && third.skips === 3)
+  const forced = decideNoteGate({ requireNote: true, hasNote: false, skips: 3, maxSkips: 3 })
+  check('闸门：到上限强制放行（防不写→永不压缩）', forced.action === 'force')
+  check('闸门：maxSkips 非法时回落到默认',
+    decideNoteGate({ requireNote: true, hasNote: false, skips: 0, maxSkips: 'x' }).max === DEFAULT_REQUIRE_NOTE_MAX_SKIPS)
+  check('闸门：放行时把推迟计数归零',
+    decideNoteGate({ requireNote: true, hasNote: true, skips: 2 }).skips === 0)
+}
+
+console.log(failures === 0 ? '\nALL PASS' : `\n${failures} FAILURE(S)`)
+process.exitCode = failures === 0 ? 0 : 1
+

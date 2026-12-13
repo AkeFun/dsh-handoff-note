@@ -1,0 +1,303 @@
+// 换窗（压缩）实现：把宿主自带摘要式压缩换成设计文档 §6 的「写便签 → 归档 → 清空 → 只装
+// 原始任务 + 当前便签 + 上一轮最后回复 + 归档指针」这一套。
+//
+// 做法是继承宿主已有的压缩引擎，只覆写 `summarize()` 这一个钩子（宿主文档写明它是唯一的
+// subclass hook）：触发策略、保留尾部、区间选择、事务提交、溢出恢复全部沿用宿主实现，
+// 我们只把「摘要内容」换成重建清单。不调模型，所以换窗零成本、结果确定、可重放。
+//
+// 为什么不用 `import ... from '@deepseek-ai/dsh-compaction-basic'`：
+// 随 dsh 安装的包不在 profile 的 node_modules 里（实测 ERR_MODULE_NOT_FOUND），
+// 但它们在 app.asar 里，可以通过 file URL 动态 import 到。这里按几种安装布局找，
+// 找不到就抛错让这一行不激活（绝不静默降级成「没有压缩」）。
+import { existsSync } from 'node:fs'
+import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { archivePointer, eventsOf, foldNote } from './lib/handoff.js'
+import {
+  assembleRebuild,
+  decideNoteGate,
+  firstUserText,
+  lastAssistantText,
+  DEFAULT_REQUIRE_NOTE_MAX_SKIPS,
+} from './lib/window.js'
+
+const ENGINE_PACKAGE = ['@deepseek-ai', 'dsh-compaction-basic', 'lib', 'index.js']
+const ENGINE_LAYOUTS = [
+  ['app.asar', 'dsh', 'node_modules'],
+  ['app', 'dsh', 'node_modules'],
+  ['app.asar', 'node_modules'],
+]
+
+async function loadBasicEngine() {
+  const tried = []
+  const resources = typeof process.resourcesPath === 'string' ? process.resourcesPath : ''
+  if (resources) {
+    for (const layout of ENGINE_LAYOUTS) {
+      const path = join(resources, ...layout, ...ENGINE_PACKAGE)
+      if (!existsSync(path)) {
+        tried.push(`missing ${path}`)
+        continue
+      }
+      try {
+        return await import(pathToFileURL(path).href)
+      } catch (error) {
+        tried.push(`failed ${path}: ${error && error.message ? error.message : error}`)
+      }
+    }
+  }
+  // 解包/开发版或将来包名可解析时。
+  try {
+    return await import('@deepseek-ai/dsh-compaction-basic')
+  } catch (error) {
+    tried.push(`bare: ${error && error.message ? error.message : error}`)
+  }
+  throw new Error(`handoff-window: 找不到宿主压缩引擎（dsh-compaction-basic）。尝试过：${tried.join(' | ')}`)
+}
+
+const { BasicCompactionEngine } = await loadBasicEngine()
+
+/** 本引擎自己的配置键（其余原样交给宿主引擎，宿主会拒绝不认识的键）。 */
+const OWN_KEYS = new Set(['maxChars', 'noteInSystemPrompt', 'requireNote', 'requireNoteMaxSkips'])
+
+const DEFAULT_WINDOW_CONFIG = Object.freeze({
+  // 重建段预算（字符）。设计 §5.5 的便签 10% 之外，这段本身也要小。
+  maxChars: 2000,
+  // 便签是否已由便签插件挂在系统提示段上（是 → 重建段不重复抄一遍）。
+  noteInSystemPrompt: true,
+  // 闸门（参考 dsh-notes-context 的「没笔记不许压」）：开启后没有便签就推迟压缩，
+  // 连续推迟到上限就强制放行——绝不允许「模型不写 → 永不压缩 → 溢出」。
+  requireNote: false,
+  requireNoteMaxSkips: DEFAULT_REQUIRE_NOTE_MAX_SKIPS,
+})
+
+/**
+ * 闸门决策（纯函数，可单独测）：这次压缩是放行、推迟，还是推迟到上限后强制放行。
+ * 宿主对 summarize 抛错的处理是「记 warn、本轮继续」，所以这里可以安全地用它推迟。
+ */
+export function gateNote({ requireNote, hasNote, skips, maxSkips }) {
+  return decideNoteGate({ requireNote, hasNote, skips, maxSkips })
+}
+
+const asNumber = (value, fallback, min, max) => {
+  const parsed = typeof value === 'number' ? value : Number(value)
+  if (!Number.isFinite(parsed)) return fallback
+  return Math.min(max, Math.max(min, Math.round(parsed)))
+}
+
+function splitConfig(raw) {
+  const source = raw && typeof raw === 'object' ? raw : {}
+  const base = {}
+  const own = {}
+  for (const [key, value] of Object.entries(source)) {
+    if (OWN_KEYS.has(key)) own[key] = value
+    else base[key] = value
+  }
+  return { base, own }
+}
+
+function normalizeWindowConfig(raw) {
+  const source = raw && typeof raw === 'object' ? raw : {}
+  return {
+    maxChars: asNumber(source.maxChars, DEFAULT_WINDOW_CONFIG.maxChars, 600, 20000),
+    noteInSystemPrompt:
+      source.noteInSystemPrompt === undefined
+        ? DEFAULT_WINDOW_CONFIG.noteInSystemPrompt
+        : Boolean(source.noteInSystemPrompt),
+    requireNote: source.requireNote === true,
+    requireNoteMaxSkips: asNumber(
+      source.requireNoteMaxSkips,
+      DEFAULT_WINDOW_CONFIG.requireNoteMaxSkips,
+      1,
+      10,
+    ),
+  }
+}
+
+/** 从会话里取「换窗时要装回去的那几样」，装配成一段文字。 */
+export function buildRebuildText(session, maxChars, noteInSystemPrompt) {
+  const events = eventsOf(session) || []
+  const state = foldNote(events)
+  let messages = []
+  try {
+    messages = typeof session.deriveMessages === 'function' ? session.deriveMessages() : []
+  } catch {
+    messages = []
+  }
+  const sessionId = session && session.id ? String(session.id) : ''
+  const seq = session && typeof session.seq === 'number' ? session.seq : undefined
+  return assembleRebuild({
+    note: state.note,
+    firstUserText: firstUserText(messages),
+    lastReply: lastAssistantText(messages),
+    archivePointer: archivePointer(sessionId, seq),
+    sessionId,
+    maxChars,
+    noteInSystemPrompt,
+  })
+}
+
+/**
+ * 换窗引擎：行为与 compaction-basic 一致，只是「摘要」变成便签式重建清单。
+ *
+ * 配置里除宿主的 compaction-basic 键（thresholdRatio / retainRatio / headroomTokens /
+ * maxTokens / compactionRetries / maxOverflowRetries / modelPolicies / auto）之外，
+ * 还认 `maxChars` 与 `noteInSystemPrompt` 两个本引擎自己的键。
+ */
+export class HandoffWindowEngine extends BasicCompactionEngine {
+  // 不要把宿主的依赖清单抄死：0.3.0 给基类加了 sessionProjections，我们抄的那份漏了它，
+  // 基类构造函数直接崩、整行插件不激活（表现为 handoff_window 工具消失）。
+  // 这里继承宿主清单，只补自己需要的 tools。
+  static inject = [...new Set([...(BasicCompactionEngine.inject || []), 'tools'])]
+
+  constructor(ctx, config = {}) {
+    const { base, own } = splitConfig(config)
+    super(ctx, base)
+    this.windowConfig = normalizeWindowConfig(own)
+    // 只在内存里，进程重启归零；不写盘。
+    this.telemetry = { assemblies: 0, lastChars: 0, lastAt: 0, noteDefers: 0, noteForced: 0 }
+    // 闸门按会话计推迟次数（写一张便签后自然归零：下次 summarize 看到 hasNote 就 pass）。
+    this.noteSkips = new WeakMap()
+    // cordis 的服务是 Proxy（为了依赖追踪），`ctx.get('compaction') === this` 永远为假；
+    // 用标记位判断「现在挂着的压缩服务是不是本引擎」。
+    this.__handoffWindow = true
+    this._registerPreviewTool()
+    // 加载即自检：patch 先把宿主 compaction-basic 关了，如果我们没真正拿到 ctx.compaction，
+    // 后果是「整个 profile 没有压缩」——必须在日志里喊出来，别让它静默降级。
+    if (!this._ownsCompaction()) {
+      try {
+        this.ctx.logger.warn(
+          'handoff-window: ctx.compaction 不是本引擎——可能有第二个压缩实现，或本引擎注册失败；'
+          + '请检查 patch 是否关闭了 compaction-basic。',
+        )
+      } catch {
+        // 日志不可用不影响其余能力。
+      }
+    }
+  }
+
+  /** 现在这个上下文里的压缩服务是不是本引擎（服务是 Proxy，按标记位认）。 */
+  _ownsCompaction() {
+    try {
+      if (!this.ctx || typeof this.ctx.get !== 'function') return false
+      const active = this.ctx.get('compaction')
+      return Boolean(active && active.__handoffWindow === true)
+    } catch {
+      return false
+    }
+  }
+
+  /**
+   * 唯一的覆写点：不调模型，直接返回「换窗后要装回去的上下文」。
+   * 宿主会用它替换被压缩区间，并做「必须比原内容小」的收敛检查。
+   * @param {object} input - 宿主编好的重放输入（系统头 + 被压缩区间的消息）；这里用不到全文。
+   * @param {object} agent - 拥有该会话的 agent（取 agent.session）。
+   * @returns {Promise<object>} 宿主 SummaryResult 形状。
+   */
+  async summarize(_input, agent, _signal) {
+    const session = agent && agent.session
+    if (!session) throw new Error('handoff-window: agent has no session to compact')
+    // 闸门：requireNote 开着且还没便签 → 抛错让宿主本轮放弃压缩（宿主只记 warn、回合继续），
+    // 下一轮再来；推迟到上限就强制放行，避免「不写 → 永不压缩 → 溢出」。
+    if (this.windowConfig.requireNote) {
+      const state = foldNote(eventsOf(session) || [])
+      const decision = gateNote({
+        requireNote: true,
+        hasNote: Boolean(state.note),
+        skips: this.noteSkips.get(session) || 0,
+        maxSkips: this.windowConfig.requireNoteMaxSkips,
+      })
+      if (decision.action === 'defer') {
+        this.noteSkips.set(session, decision.skips)
+        this.telemetry.noteDefers += 1
+        this.ctx.logger.warn(
+          `handoff-window: requireNote 已开但会话还没有便签（第 ${decision.skips}/${decision.max} 次推迟压缩）；`
+          + '提示模型先写一张 handoff_note，再让它压。',
+        )
+        throw new Error(
+          `handoff-window: no handoff note yet (deferring compaction ${decision.skips}/${decision.max}); `
+          + 'write one with handoff_note, then compaction will run next round',
+        )
+      }
+      this.noteSkips.delete(session)
+      if (decision.action === 'force') {
+        this.telemetry.noteForced += 1
+        this.ctx.logger.warn('handoff-window: requireNote 推迟到达上限，强制用退化装配压缩（无便签）。')
+      }
+    }
+    const text = buildRebuildText(session, this.windowConfig.maxChars, this.windowConfig.noteInSystemPrompt)
+    this.telemetry.assemblies += 1
+    this.telemetry.lastChars = text.length
+    this.telemetry.lastAt = Date.now()
+    this.ctx.logger.info(`handoff-window: rebuild context ${text.length} chars`)
+    return {
+      summary: [{ type: 'text', text }],
+      // 没有模型调用：用明确的哨兵值，别冒称某次 LLM 摘要。
+      provider: 'handoff-window',
+      model: 'note-assembly',
+    }
+  }
+
+  /** 预览/状态工具：调用真实装配逻辑，但不压缩、不改会话。 */
+  _registerPreviewTool() {
+    const tools = this.ctx && this.ctx.tools
+    if (!tools || typeof tools.register !== 'function') return
+    // execute 是工具定义对象上的方法，this 不是引擎实例；先固定住引擎引用。
+    const engine = this
+    try {
+      const dispose = tools.register({
+        name: 'handoff_window',
+        description: [
+          '「换窗预览」：看下一次压缩换窗时，会被装回去的那段重建上下文长什么样（只读，不压缩）。',
+          'action:"preview" 返回装配结果；action:"status" 返回换窗策略（阈值/保留尾部/段预算）与统计。',
+          '换窗本身由压缩时机自动触发，不需要也不能手动执行。',
+        ].join(''),
+        parameters: {
+          type: 'object',
+          properties: {
+            action: { type: 'string', enum: ['preview', 'status'], description: 'preview 看装配结果；status 看策略与统计。' },
+          },
+          required: ['action'],
+        },
+        output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: String(value ?? '') }] },
+        isConcurrencySafe: () => true,
+        async execute(args, exec) {
+          const action = String((args && args.action) || 'preview')
+          const session = (exec && exec.agent && exec.agent.session) || (exec && exec.session)
+          if (!session) return '没有可用会话，无法预览换窗。'
+          if (action === 'status') {
+            const threshold = Math.round(Number(engine.config.thresholdRatio) * 100)
+            const retention = engine.config.retainTokens === undefined
+              ? `${Math.round(Number(engine.config.retainRatio) * 100)}%`
+              : `${engine.config.retainTokens} token`
+            return [
+              '换窗策略（handoff-window）',
+              `- 触发：上下文到 ${threshold}% 时压缩并换窗（auto=${engine.config.auto === true ? 'on' : 'off'}）`,
+              `- 保留尾部：最近 ${retention} 原样保留，其余换成重建清单`,
+              `- 重建段预算：${engine.windowConfig.maxChars} 字；便签在系统提示里=${engine.windowConfig.noteInSystemPrompt ? '是（不重复抄）' : '否'}`,
+              '- 摘要来源：便签装配，不调用模型（provider=handoff-window）',
+              `- 便签闸门：${engine.windowConfig.requireNote
+                ? `开（没便签先推迟压缩，最多 ${engine.windowConfig.requireNoteMaxSkips} 次后强制放行；本进程推迟 ${engine.telemetry.noteDefers} 次 / 强制放行 ${engine.telemetry.noteForced} 次）`
+                : '关（没便签也照常压缩，退化成「原始任务 + 上一轮回复 + 归档」）'}`,
+              `- 引擎自检：ctx.compaction ${engine._ownsCompaction() ? '= 本引擎（已接管）' : '不是本引擎（异常，可能有第二个压缩实现）'}；` +
+                '宿主 compaction-basic 应由 patch 关闭（关掉它才不会两个实现抢同一个服务）。',
+              `- 本进程已装配 ${engine.telemetry.assemblies} 次${engine.telemetry.assemblies > 0 ? `（最近一次 ${engine.telemetry.lastChars} 字）` : ''}`,
+            ].join('\n')
+          }
+          const text = buildRebuildText(session, engine.windowConfig.maxChars, engine.windowConfig.noteInSystemPrompt)
+          return `下一次换窗会装回下面这段（${text.length} 字，不超过 ${engine.windowConfig.maxChars}）：\n\n${text}`
+        },
+      })
+      if (typeof dispose === 'function' && typeof this.ctx.effect === 'function') {
+        try {
+          this.ctx.effect(() => () => dispose())
+        } catch {
+          // 作用域已关闭，交给进程退出。
+        }
+      }
+    } catch (error) {
+      this.ctx.logger.warn(`handoff-window: 注册预览工具失败：${error && error.message ? error.message : error}`)
+    }
+  }
+}
+
+export default HandoffWindowEngine

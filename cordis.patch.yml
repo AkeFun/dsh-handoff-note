@@ -1,0 +1,28 @@
+# 便签纸交接快照 + 换窗 —— DSH bundle patch
+#
+# 两个 Host 插件行：
+#   1) handoff-note   便签：工具 + 系统提示段 + 水位提醒
+#   2) handoff-window 换窗：继承宿主压缩引擎，把「摘要式压缩」换成设计文档 §6 的
+#      「写便签 → 归档 → 清空 → 只装原始任务 + 便签 + 上一轮最后回复 + 归档指针」
+#
+# 换窗接管了 ctx.compaction，所以同一上下文里必须把宿主的 compaction-basic 关掉
+# （一个上下文只允许一个压缩实现）。回退办法：把第一行 disabled 改成 false，
+# 再把 handoff-window 那行删掉，然后重装这个 bundle。
+#
+# 便签的水位提醒设在 0.7：比换窗阈值 0.8 早一步，保证「先写便签、再换窗」。
+- id: compaction-basic
+  disabled: true
+- insert:
+    - id: handoff-note
+      name: 'dsh-handoff-note'
+      config:
+        pressureThreshold: 0.7
+    - id: handoff-window
+      name: 'dsh-handoff-note/window'
+      config:
+        # 与宿主默认一致：满 80% 触发，最近 16% 原样保留（设计 §4 EoCC / §5.5）。
+        thresholdRatio: 0.8
+        retainRatio: 0.16
+        # 重建段自己的预算（字符）；便签在系统提示里，不重复抄。
+        maxChars: 2000
+        noteInSystemPrompt: true

@@ -250,7 +250,7 @@ $env:ELECTRON_RUN_AS_NODE='1'
   `constraints` / `established_facts` / `dead_ends` / `read_pointers` 与上一版取并集（旧在前、去重）；
   整张替换字段（`task_goal` / `changes` / `next_plan` / `immediate_next_step` / `state_snapshot` / `goal_done` / `note_id`）
   **这次传了就替换、这次没传就沿用上一版**（0.1.1 起，防「只写新增」的并集写把改动/计划/快照整段清空）；
-  要清空某一整张字段，显式传空（如 `changes: []`）。
+  要清空某一整张字段，显式传空（如 `changes: []`）。`foldNote`（从日志折叠状态）与 `validateWrite`（写入校验）用同一套语义（0.1.4 起）。
   `mode: "merge"` 与默认同义（兼容旧调用），`mode: "replace"` 才整张替换（旧条目全部丢掉）。`replace` 漏掉上一版内容时会收到
   **缩水警告**（事实缺 ≥2 条或死路缺 ≥1 条），但仍正常保存。
 - **升级前的历史会话语义修正（有意为之）**：0.2.0 及更早的 `write` 事件没有 `mode` 字段，按新默认会被并集，

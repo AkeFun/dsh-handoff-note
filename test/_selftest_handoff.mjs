@@ -344,6 +344,29 @@ check('updatedTurn 记录所在轮次', foldNote([{ seq: 40, type: 'tool/call', 
   })())
 }
 
+// --- F2 折叠路径的落空保护（0.1.4 修复：foldNote 与 validateWrite 语义不一致）----
+{
+  const base = { action: 'write', task_goal: 'T', immediate_next_step: 'n1', established_facts: ['f1'], changes: [{ what: 'c1' }], next_plan: ['p1'], state_snapshot: ['k=v'], dead_ends: ['d1'] }
+  const partial = { action: 'write', task_goal: 'T', immediate_next_step: 'n2', established_facts: ['f2'] }
+  const events = [
+    { seq: 930, type: 'tool/call', data: { name: 'handoff_note', callId: 'm1', turn: 1, arguments: JSON.stringify(base) } },
+    { seq: 931, type: 'tool/call', data: { name: 'handoff_note', callId: 'm2', turn: 2, arguments: JSON.stringify(partial) } },
+  ]
+  const foldedM = foldNote(events)
+  check('F2 折叠：并集省略改动/计划/快照沿用上一版',
+    foldedM.note.changes.length === 1 && foldedM.note.nextPlan.join() === 'p1' && foldedM.note.stateSnapshot.join() === 'k=v',
+    JSON.stringify({ c: foldedM.note.changes.length, p: foldedM.note.nextPlan, s: foldedM.note.stateSnapshot }))
+  check('F2 折叠：facts 并集', foldedM.note.facts.join() === 'f1,f2')
+  const clearedM = foldNote([...events, { seq: 932, type: 'tool/call', data: { name: 'handoff_note', callId: 'm3', turn: 3, arguments: JSON.stringify({ ...partial, next_plan: [], changes: [] }) } }])
+  check('F2 折叠：显式传空才清空', clearedM.note.nextPlan.length === 0 && clearedM.note.changes.length === 0 && clearedM.note.stateSnapshot.join() === 'k=v')
+  check('F2 validateWrite 与 foldNote 结果一致', (() => {
+    const v = validateWrite(partial, cfg, lim, { previous: validateWrite(base, cfg, lim).note })
+    return JSON.stringify(v.note.changes) === JSON.stringify(foldedM.note.changes)
+      && JSON.stringify(v.note.stateSnapshot) === JSON.stringify(foldedM.note.stateSnapshot)
+      && JSON.stringify(v.note.nextPlan) === JSON.stringify(foldedM.note.nextPlan)
+  })())
+}
+
 // --- D3 容量回到窗口 10% ----------------------------------------------------
 {
   const eff8k = effectiveMaxChars(cfg, 8000)

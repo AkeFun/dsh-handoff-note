@@ -5,7 +5,7 @@
 > not an LLM summary — becomes the rebuilt window. No model call at the boundary, and an
 > archive pointer so nothing is ever lost.
 
-当前版本：**0.1.3** · 适配 DSH **0.3.0-rc.1 / 0.3.0-rc.5** · License **MIT**
+当前版本：**0.1.4** · 适配 DSH **0.3.0-rc.1 / 0.3.0-rc.5** · License **MIT**
 
 ---
 
@@ -123,7 +123,7 @@ handoff_note   action:"status"   # 看便签/水位/退避计数
 ## 兼容与验证
 
 - DSH **0.3.0-rc.1** 与 **0.3.0-rc.5** 实测通过（升级到 rc.5 后换窗与自检照常）；`engines.dsh: ">=0.3.0-rc.1 <0.4.0-0"`
-- 纯函数自检 **193 项 ALL PASS**：`node test/_selftest_handoff.mjs`
+- 纯函数自检 **197 项 ALL PASS**：`node test/_selftest_handoff.mjs`
 - 换窗端到端实跑过：`compaction/summary` 里 `provider=handoff-window`、`model=note-assembly`、无 `llmStreamCall`，295,351 token → 750 字，上下文 59% → 28%
 - 真实会话统计（2026-12-13 ~ 12-23 两个长会话）：自动换窗 **11 次**全部 `provider=handoff-window`、零 LLM 调用、shadowed 271k–369k token；每次换窗前 0–3 轮内都有新写的便签（**0 次无便签换窗**）；提醒响应率 79/97 = 81%（改造前 4/58 = 7%）
 - 多 preset：`standard`（大会话 11 次换窗）与 `cordis`（yixi 会话 12-13 后 3 次）实证走本引擎；5 个内置 preset 的压缩组结构相同（同一 `compaction-basic` 行 id 被本 patch 停用，回落到主机引擎）；`chat` / `minimal` / `ptc` 无会话实测，结构同上。若将来某个 preset 换了压缩后端行 id，换窗就不会接管——升级后先看 `handoff_window status` 与 `compaction/summary.provider`
@@ -136,7 +136,7 @@ index.js            # 便签行：工具、系统提示段、提醒、命令
 window.js           # 换窗行：继承宿主压缩引擎，覆写 summarize()
 lib/handoff.js      # 纯函数：字段规范、折叠、校验、评分、渲染
 lib/window.js       # 纯函数：重建清单装配、便签闸门决策
-test/_selftest_handoff.mjs   # 193 项纯函数自检
+test/_selftest_handoff.mjs   # 197 项纯函数自检
 cordis.patch.yml    # 关掉 compaction-basic + 插入两行插件
 docs/DETAIL.md      # 设计细节、提醒策略、换窗语义
 locale/ icon.svg    # 插件页标题/描述与图标
@@ -148,9 +148,10 @@ locale/ icon.svg    # 插件页标题/描述与图标
 
 | 版本 | 日期 | 要点 |
 | --- | --- | --- |
-| **0.1.3** | 2026-12-23 | `requireNote` 闸门默认打开；补多 preset 核对记录 |
+| **0.1.4** | 2026-12-23 | 修复：折叠路径也遵守「省略沿用上一版」（0.1.1 只修了写入校验路径） |
+| 0.1.3 | 2026-12-23 | `requireNote` 闸门默认打开；补多 preset 核对记录 |
 | 0.1.2 | 2026-12-23 | 工具描述同步并集新语义（同 0.1.1 内容，重新发版解决缓存问题） |
-| 0.1.1 | 2026-12-23 | 修复：并集清空省略整段、闸门在超限时卡死；上限放宽 4500；193 项自检 |
+| 0.1.1 | 2026-12-23 | 修复：并集清空省略整段、闸门在超限时卡死；上限放宽 4500；197 项自检 |
 | 0.1.0 | 2026-12-13 | 首个公开版本：便签 + 换窗 + 提醒 + 闸门（默认关） |
 
 ## License

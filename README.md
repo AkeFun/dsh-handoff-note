@@ -5,7 +5,7 @@
 > not an LLM summary — becomes the rebuilt window. No model call at the boundary, and an
 > archive pointer so nothing is ever lost.
 
-当前版本：**0.1.1** · 适配 DSH **0.3.0-rc.1 / 0.3.0-rc.5** · License **MIT**
+当前版本：**0.1.2** · 适配 DSH **0.3.0-rc.1 / 0.3.0-rc.5** · License **MIT**
 
 ---
 

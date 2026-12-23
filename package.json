@@ -1,6 +1,6 @@
 {
   "name": "dsh-handoff-note",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "private": true,
   "description": "便签纸交接快照 + 换窗：长程任务把状态写成结构化便签放进每次请求，并在上下文满时按便签换窗（清空历史、只装原始任务+便签+上一轮回复+归档指针）。",
   "type": "module",

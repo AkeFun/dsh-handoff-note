@@ -5,7 +5,7 @@
 > not an LLM summary — becomes the rebuilt window. No model call at the boundary, and an
 > archive pointer so nothing is ever lost.
 
-当前版本：**0.1.2** · 适配 DSH **0.3.0-rc.1 / 0.3.0-rc.5** · License **MIT**
+当前版本：**0.1.3** · 适配 DSH **0.3.0-rc.1 / 0.3.0-rc.5** · License **MIT**
 
 ---
 
@@ -28,7 +28,7 @@
 到窗口 80% 时，压缩仍然由宿主引擎触发、保留最近 16% 原样，**但被压掉的那段不再交给模型总结**，而是换成一段确定性的重建清单（见下）。`provider=handoff-window`，没有 `llmStreamCall`。
 
 **③ 提醒与闸门。**
-水位 / 滚动 / 收尾三档提醒；连续几次提醒都没写就自动退避（2→4→6…封顶 12 轮，提醒里写明「已连续 N 次未写」），避免长任务里一直念。可选 `requireNote` 闸门：没便签就先**推迟压缩**，推迟 3 次后强制放行——绝不因为模型不写而永远不压；上下文接近上限（≥95%）或读不到水位时不推迟，先把当前超限的会话压下来。
+水位 / 滚动 / 收尾三档提醒；连续几次提醒都没写就自动退避（2→4→6…封顶 12 轮，提醒里写明「已连续 N 次未写」），避免长任务里一直念。`requireNote` 闸门（代码默认关，**本包 patch 已开**）：没便签就先**推迟压缩**，推迟 3 次后强制放行——绝不因为模型不写而永远不压；上下文接近上限（≥95%）或读不到水位时不推迟，先把当前超限的会话压下来。
 
 ## 两个插件行
 
@@ -102,7 +102,7 @@ handoff_note   action:"status"   # 看便签/水位/退避计数
 | `retainRatio` | `0.16` | 最近多少比例原样保留 |
 | `maxChars` | `2000` | 重建段预算 |
 | `noteInSystemPrompt` | `true` | 便签是否已在系统提示里；`false` 时重建段附便签全文 |
-| `requireNote` | `false` | 没便签先推迟压缩的闸门 |
+| `requireNote` | `false`（本 patch 设 `true`） | 没便签先推迟压缩的闸门；水位 ≥95% 或读不到水位时不推迟 |
 | `requireNoteMaxSkips` | `3` | 闸门最多推迟几次（1–10）后强制放行 |
 | `auto` | `true` | 关掉只接受手动压缩（`/compact` 走同一套装配） |
 
@@ -126,6 +126,7 @@ handoff_note   action:"status"   # 看便签/水位/退避计数
 - 纯函数自检 **193 项 ALL PASS**：`node test/_selftest_handoff.mjs`
 - 换窗端到端实跑过：`compaction/summary` 里 `provider=handoff-window`、`model=note-assembly`、无 `llmStreamCall`，295,351 token → 750 字，上下文 59% → 28%
 - 真实会话统计（2026-12-13 ~ 12-23 两个长会话）：自动换窗 **11 次**全部 `provider=handoff-window`、零 LLM 调用、shadowed 271k–369k token；每次换窗前 0–3 轮内都有新写的便签（**0 次无便签换窗**）；提醒响应率 79/97 = 81%（改造前 4/58 = 7%）
+- 多 preset：`standard`（大会话 11 次换窗）与 `cordis`（yixi 会话 12-13 后 3 次）实证走本引擎；5 个内置 preset 的压缩组结构相同（同一 `compaction-basic` 行 id 被本 patch 停用，回落到主机引擎）；`chat` / `minimal` / `ptc` 无会话实测，结构同上。若将来某个 preset 换了压缩后端行 id，换窗就不会接管——升级后先看 `handoff_window status` 与 `compaction/summary.provider`
 - 已知边界：除当前 profile 的主 preset 外，其它 preset（ptc / minimal / chat）是否同样被接管尚未逐一验证；DSH 升级后请先跑一次 `status` 自检
 
 ## 目录

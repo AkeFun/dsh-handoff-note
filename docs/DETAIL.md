@@ -171,7 +171,7 @@ $env:ELECTRON_RUN_AS_NODE='1'
 `/compact`（若启用）走同一个 `compactNow` 与同一个装配函数：手动压缩出来的也是「原始任务 + 便签 + 上一轮回复
 + 归档指针」，不是 LLM 摘要。
 
-`requireNote` 闸门在上下文接近上限（水位 ≥95%）或读不到水位时**不推迟**压缩：宿主的上下文溢出恢复（context-overflow）
+`requireNote` 闸门（代码默认关、本包 patch 已开）在上下文接近上限（水位 ≥95%）或读不到水位时**不推迟**压缩：宿主的上下文溢出恢复（context-overflow）
 也走同一条 `summarize()`，那时再推迟会把已经超限的会话卡死，必须先压。
 
 设计文档 §6 的「换窗」在本包里由第二个插件行 `handoff-window` 落地：它继承宿主自带的压缩引擎

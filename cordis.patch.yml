@@ -29,3 +29,7 @@
         # 重建段自己的预算（字符）；便签在系统提示里，不重复抄。
         maxChars: 2000
         noteInSystemPrompt: true
+        # 便签闸门（默认关；本 patch 开）：没便签先推迟压缩，推迟 3 次后强制放行；
+        # 水位 ≥95% 或读不到水位时不推迟（含 context-overflow 恢复）。
+        requireNote: true
+        requireNoteMaxSkips: 3

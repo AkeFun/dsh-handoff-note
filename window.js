@@ -74,8 +74,8 @@ const DEFAULT_WINDOW_CONFIG = Object.freeze({
  * 闸门决策（纯函数，可单独测）：这次压缩是放行、推迟，还是推迟到上限后强制放行。
  * 宿主对 summarize 抛错的处理是「记 warn、本轮继续」，所以这里可以安全地用它推迟。
  */
-export function gateNote({ requireNote, hasNote, skips, maxSkips }) {
-  return decideNoteGate({ requireNote, hasNote, skips, maxSkips })
+export function gateNote({ requireNote, hasNote, skips, maxSkips, nearLimit }) {
+  return decideNoteGate({ requireNote, hasNote, skips, maxSkips, nearLimit })
 }
 
 const asNumber = (value, fallback, min, max) => {
@@ -110,6 +110,21 @@ function normalizeWindowConfig(raw) {
       1,
       10,
     ),
+  }
+}
+
+/** 读上下文占用比例（tokenMeter 的 context-pressure 投影）；服务缺失或数据不全返回 null。 */
+function readPressureRatio(ctx, session) {
+  try {
+    const meter = ctx && ctx.tokenMeter
+    if (!meter || typeof meter.contextPressure !== 'function') return null
+    const pressure = meter.contextPressure(session)
+    const tokens = Number(pressure && pressure.pressureTokens)
+    const window = Number(pressure && pressure.contextWindow)
+    if (!Number.isFinite(tokens) || !Number.isFinite(window) || window <= 0) return null
+    return Math.min(1, Math.max(0, tokens / window))
+  } catch {
+    return null
   }
 }
 
@@ -200,11 +215,16 @@ export class HandoffWindowEngine extends BasicCompactionEngine {
     // 下一轮再来；推迟到上限就强制放行，避免「不写 → 永不压缩 → 溢出」。
     if (this.windowConfig.requireNote) {
       const state = foldNote(eventsOf(session) || [])
+      const ratio = readPressureRatio(this.ctx, session)
+      // 已接近/超过上下文上限（含 context-overflow 恢复）时不再推迟——不然会把已经超限的
+      // 会话卡死；水位读不到也按「接近上限」处理，宁可退化压缩也不卡住。
+      const nearLimit = ratio === null || ratio >= 0.95
       const decision = gateNote({
         requireNote: true,
         hasNote: Boolean(state.note),
         skips: this.noteSkips.get(session) || 0,
         maxSkips: this.windowConfig.requireNoteMaxSkips,
+        nearLimit,
       })
       if (decision.action === 'defer') {
         this.noteSkips.set(session, decision.skips)

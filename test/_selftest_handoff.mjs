@@ -8,6 +8,7 @@ import {
   describeActivity,
   describeNote,
   effectiveMaxChars,
+  explicitReplaceFields,
   exportNote,
   foldActivity,
   foldNote,
@@ -303,7 +304,16 @@ check('updatedTurn 记录所在轮次', foldNote([{ seq: 40, type: 'tool/call', 
   check('D2 死路/指针/约束也并集',
     v2.note.deadEnds.join() === 'd1,d2' && v2.note.readPointers.includes('a.ts#L1') && v2.note.constraints.includes('c1'),
     JSON.stringify({ d: v2.note.deadEnds, r: v2.note.readPointers, c: v2.note.constraints }))
-  check('D2 易变字段整张替换', v2.note.taskGoal === 'g2' && v2.note.nextPlan.length === 0)
+  check('D2 易变字段给了新值即替换', v2.note.taskGoal === 'g2')
+  check('D2 并集省略计划=沿用上一版（落空保护）', v2.note.nextPlan.join() === 'p1', JSON.stringify(v2.note?.nextPlan))
+  const clearedPlan = validateWrite({ ...n2, next_plan: [] }, cfg, lim, { previous: v1.note })
+  check('D2 显式传空才清空计划', clearedPlan.note.nextPlan.length === 0)
+  const keptChanges = validateWrite({ ...n2, changes: [{ what: 'x' }] }, cfg, lim, { previous: v1.note })
+  check('D2 显式改动覆盖上一版', keptChanges.note.changes.length === 1 && keptChanges.note.changes[0].what === 'x')
+  check('F1 explicitReplaceFields 只认显式给出的字段', (() => {
+    const given = explicitReplaceFields({ changes: [], next_plan: ['p'] })
+    return given.has('changes') && given.has('nextPlan') && !given.has('stateSnapshot') && !given.has('goalDone')
+  })())
   const replaced = validateWrite({ ...n2, mode: 'replace' }, cfg, lim, { previous: v1.note })
   check('D2 mode:replace 清空旧条目', JSON.stringify(replaced.note.facts) === JSON.stringify(['f4']), JSON.stringify(replaced.note?.facts))
   const explicitMerge = validateWrite({ ...n2, mode: 'merge' }, cfg, lim, { previous: v1.note })
@@ -694,6 +704,13 @@ check('updatedTurn 记录所在轮次', foldNote([{ seq: 40, type: 'tool/call', 
     decideNoteGate({ requireNote: true, hasNote: false, skips: 0, maxSkips: 'x' }).max === DEFAULT_REQUIRE_NOTE_MAX_SKIPS)
   check('闸门：放行时把推迟计数归零',
     decideNoteGate({ requireNote: true, hasNote: true, skips: 2 }).skips === 0)
+  // 0.1.1：已接近/超过上限（含 context-overflow 恢复）不再推迟，否则把超限会话卡死。
+  check('闸门：接近上限时有便签也放行（不推迟）',
+    decideNoteGate({ requireNote: true, hasNote: false, skips: 0, nearLimit: true }).action === 'pass')
+  check('闸门：接近上限时连推迟计数都不留',
+    decideNoteGate({ requireNote: true, hasNote: false, skips: 2, nearLimit: true }).skips === 0)
+  check('闸门：不接近上限才推迟',
+    decideNoteGate({ requireNote: true, hasNote: false, skips: 0, nearLimit: false }).action === 'defer')
 }
 
 console.log(failures === 0 ? '\nALL PASS' : `\n${failures} FAILURE(S)`)

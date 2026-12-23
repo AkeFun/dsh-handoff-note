@@ -82,7 +82,7 @@ const TOOL_DESCRIPTION = [
   '要换到另一个会话继续：原会话 action:"export" 拿便签 JSON，新会话 action:"import"（note 填那段 JSON）导进来，',
   '便签就继承过去了。',
   '同一个会话里不用换窗：插件会自动汇总最近几轮工具的成功与失败，在提醒里给你，写便签时一并记进去即可。',
-  '默认语义：已确认事实、死路、已读指针、约束与上一版取并集（旧在前、去重），目标/改动/计划/下一步/状态快照整张替换；',
+  '默认语义：已确认事实、死路、已读指针、约束与上一版取并集（旧在前、去重）；目标/改动/计划/下一步/状态快照：这次传了就整张替换、没传就沿用上一版（要清空就显式传空，如 changes: []）；',
   '所以更新时只写这一轮新增的东西就行。要清空旧条目才显式加 mode:"replace"。',
   '硬性要求：task_goal、immediate_next_step 必填；established_facts 至少一条（首次写入可以空，便签一旦存在就必须有，',
   '完整性按「合并后实际生效的便签」判，所以更新时只写新增的就行）；死路/剩余计划/已读指针/状态快照缺失不会拒绝，只提示完整性。',
@@ -140,7 +140,7 @@ const TOOL_PARAMETERS = {
         },
         required: ['what'],
       },
-      description: '已做改动与验证状态（整张替换：带上这一阶段全部改动）。',
+      description: '已做改动与验证状态（传了就整张替换：带上这一阶段全部改动；没传沿用上一版）。',
     },
     dead_ends: {
       type: 'array',
@@ -150,7 +150,7 @@ const TOOL_PARAMETERS = {
     next_plan: {
       type: 'array',
       items: { type: 'string' },
-      description: '剩余计划，有序、可执行（整张替换）。',
+      description: '剩余计划，有序、可执行（传了就整张替换；没传沿用上一版）。',
     },
     immediate_next_step: {
       type: 'string',
@@ -168,7 +168,7 @@ const TOOL_PARAMETERS = {
       ],
       description:
         '必须延续的运行状态与关键变量。数组：["pool_size=50"]；也可以写 KV 对象 {pool_size: 50, timeout_ms: 1000}，'
-        + '内部会展开成 k=v 并按 key 排序（整张替换）。',
+        + '内部会展开成 k=v 并按 key 排序（传了就整张替换；没传沿用上一版）。',
     },
     goal_done: {
       type: 'boolean',
@@ -179,7 +179,7 @@ const TOOL_PARAMETERS = {
       type: 'string',
       enum: ['auto', 'merge', 'replace'],
       description:
-        'write 可选。auto（缺省）与 merge 同义：约束/事实/死路/指针与上一版取并集（旧在前、去重），其余字段整张替换；'
+        'write 可选。auto（缺省）与 merge 同义：约束/事实/死路/指针与上一版取并集（旧在前、去重），其余字段这次传了就替换、没传沿用上一版（显式传空才清空）；'
         + 'replace：整张替换，旧条目全部丢掉（要清空误留条目时用）。',
     },
   },

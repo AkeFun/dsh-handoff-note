@@ -5,7 +5,7 @@
 > not an LLM summary — becomes the rebuilt window. No model call at the boundary, and an
 > archive pointer so nothing is ever lost.
 
-当前版本：**0.1.0** · 适配 DSH **0.3.0-rc.1** · License **MIT**
+当前版本：**0.1.1** · 适配 DSH **0.3.0-rc.1 / 0.3.0-rc.5** · License **MIT**
 
 ---
 
@@ -28,7 +28,7 @@
 到窗口 80% 时，压缩仍然由宿主引擎触发、保留最近 16% 原样，**但被压掉的那段不再交给模型总结**，而是换成一段确定性的重建清单（见下）。`provider=handoff-window`，没有 `llmStreamCall`。
 
 **③ 提醒与闸门。**
-水位 / 滚动 / 收尾三档提醒；连续几次提醒都没写就自动退避（2→4→6…封顶 12 轮，提醒里写明「已连续 N 次未写」），避免长任务里一直念。可选 `requireNote` 闸门：没便签就先**推迟压缩**，推迟 3 次后强制放行——绝不因为模型不写而永远不压。
+水位 / 滚动 / 收尾三档提醒；连续几次提醒都没写就自动退避（2→4→6…封顶 12 轮，提醒里写明「已连续 N 次未写」），避免长任务里一直念。可选 `requireNote` 闸门：没便签就先**推迟压缩**，推迟 3 次后强制放行——绝不因为模型不写而永远不压；上下文接近上限（≥95%）或读不到水位时不推迟，先把当前超限的会话压下来。
 
 ## 两个插件行
 
@@ -76,6 +76,8 @@ handoff_note   action:"status"   # 看便签/水位/退避计数
 3. 上下文到水位时插件会提醒；不想被催就写一张，提醒自动退避。
 4. 换会话继续：原会话 `export` 出 JSON，新会话 `import` 进去。
 
+> 并集写入（默认）时，这次**没传**的「已做改动 / 剩余计划 / 状态快照 / goal_done」会**沿用上一版**，不会被清空；要清空就显式传空（`changes: []`）。只有 `mode:"replace"` 才整张替换（旧条目全丢，事实/死路缩水会收到警告）。
+
 ## 配置
 
 在 profile 的 `cordis.patch.yml` 里给对应行加 `config`。
@@ -88,7 +90,7 @@ handoff_note   action:"status"   # 看便签/水位/退避计数
 | `strategy` | `eocc` | `eocc`（水位/滚动/收尾）或 `sac`（每完成一步提醒一次） |
 | `remindAfterTurns` | `3` | 便签几轮没更新就滚动提醒 |
 | `remindCooldownTurns` | `2` | 跨轮提醒冷却；连续未响应时按退避拉长（2→4→6…封顶 12） |
-| `maxNoteChars` / `maxNoteRatio` | `3000` / `0.1` | 便签字数上限：两者取小（1M 窗口下就是 3000 字） |
+| `maxNoteChars` / `maxNoteRatio` | `3000` / `0.1` | 便签字数上限：两者取小。本 profile 的 patch 把 `maxNoteChars` 设成 `4500`（实测 3000 字上限下长任务常撞顶被拒） |
 | `allowEmptyFirstFacts` | `true` | 第一条便签是否允许没有「已确认事实」 |
 | `activityTurns` / `activityMaxChars` | `6` / `800` | 提醒里附带「最近几轮工具成功/失败」的窗口与字数 |
 
@@ -120,9 +122,10 @@ handoff_note   action:"status"   # 看便签/水位/退避计数
 
 ## 兼容与验证
 
-- DSH **0.3.0-rc.1** 实测通过；`engines.dsh: ">=0.3.0-rc.1 <0.4.0-0"`
-- 纯函数自检 **186 项 ALL PASS**：`node test/_selftest_handoff.mjs`
+- DSH **0.3.0-rc.1** 与 **0.3.0-rc.5** 实测通过（升级到 rc.5 后换窗与自检照常）；`engines.dsh: ">=0.3.0-rc.1 <0.4.0-0"`
+- 纯函数自检 **193 项 ALL PASS**：`node test/_selftest_handoff.mjs`
 - 换窗端到端实跑过：`compaction/summary` 里 `provider=handoff-window`、`model=note-assembly`、无 `llmStreamCall`，295,351 token → 750 字，上下文 59% → 28%
+- 真实会话统计（2026-12-13 ~ 12-23 两个长会话）：自动换窗 **11 次**全部 `provider=handoff-window`、零 LLM 调用、shadowed 271k–369k token；每次换窗前 0–3 轮内都有新写的便签（**0 次无便签换窗**）；提醒响应率 79/97 = 81%（改造前 4/58 = 7%）
 - 已知边界：除当前 profile 的主 preset 外，其它 preset（ptc / minimal / chat）是否同样被接管尚未逐一验证；DSH 升级后请先跑一次 `status` 自检
 
 ## 目录
@@ -132,7 +135,7 @@ index.js            # 便签行：工具、系统提示段、提醒、命令
 window.js           # 换窗行：继承宿主压缩引擎，覆写 summarize()
 lib/handoff.js      # 纯函数：字段规范、折叠、校验、评分、渲染
 lib/window.js       # 纯函数：重建清单装配、便签闸门决策
-test/_selftest_handoff.mjs   # 186 项纯函数自检
+test/_selftest_handoff.mjs   # 193 项纯函数自检
 cordis.patch.yml    # 关掉 compaction-basic + 插入两行插件
 docs/DETAIL.md      # 设计细节、提醒策略、换窗语义
 locale/ icon.svg    # 插件页标题/描述与图标

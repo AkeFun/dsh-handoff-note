@@ -344,7 +344,7 @@ check('updatedTurn 记录所在轮次', foldNote([{ seq: 40, type: 'tool/call', 
   })())
 }
 
-// --- F2 折叠路径的落空保护（0.1.4 修复：foldNote 与 validateWrite 语义不一致）----
+// --- F2 折叠路径的落空保护（foldNote 与 validateWrite 语义不一致的修复）----
 {
   const base = { action: 'write', task_goal: 'T', immediate_next_step: 'n1', established_facts: ['f1'], changes: [{ what: 'c1' }], next_plan: ['p1'], state_snapshot: ['k=v'], dead_ends: ['d1'] }
   const partial = { action: 'write', task_goal: 'T', immediate_next_step: 'n2', established_facts: ['f2'] }

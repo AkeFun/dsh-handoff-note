@@ -124,10 +124,9 @@ handoff_note   action:"status"   # 看便签/水位/退避计数
 
 - DSH **0.3.0-rc.1** 与 **0.3.0-rc.5** 实测通过（升级到 rc.5 后换窗与自检照常）；`engines.dsh: ">=0.3.0-rc.1 <0.4.0-0"`
 - 纯函数自检 **197 项 ALL PASS**：`node test/_selftest_handoff.mjs`
-- 换窗端到端实跑过：`compaction/summary` 里 `provider=handoff-window`、`model=note-assembly`、无 `llmStreamCall`，295,351 token → 750 字，上下文 59% → 28%
-- 真实会话统计（2026-12-13 ~ 12-23 两个长会话）：自动换窗 **11 次**全部 `provider=handoff-window`、零 LLM 调用、shadowed 271k–369k token；每次换窗前 0–3 轮内都有新写的便签（**0 次无便签换窗**）；提醒响应率 79/97 = 81%（改造前 4/58 = 7%）
-- 多 preset：`standard`（大会话 11 次换窗）与 `cordis`（yixi 会话 12-13 后 3 次）实证走本引擎；5 个内置 preset 的压缩组结构相同（同一 `compaction-basic` 行 id 被本 patch 停用，回落到主机引擎）；`chat` / `minimal` / `ptc` 无会话实测，结构同上。若将来某个 preset 换了压缩后端行 id，换窗就不会接管——升级后先看 `handoff_window status` 与 `compaction/summary.provider`
-- 已知边界：除当前 profile 的主 preset 外，其它 preset（ptc / minimal / chat）是否同样被接管尚未逐一验证；DSH 升级后请先跑一次 `status` 自检
+- 换窗端到端实测过：`compaction/summary` 里 `provider=handoff-window`、`model=note-assembly`、无 `llmStreamCall`（不调模型）
+- 多 preset：`standard`、`cordis` 实测走本引擎；5 个内置 preset 的压缩组结构相同（同一 `compaction-basic` 行 id 被本 patch 停用，回落到主机引擎）；`chat` / `minimal` / `ptc` 未实测、结构同上。若某个 preset 换了压缩后端行 id，换窗不会接管——升级后看 `handoff_window status` 与 `compaction/summary.provider`
+- 已知边界：DSH 升级后请先跑一次 `status` 自检；被本 patch 停用的 `compaction-basic` 与手写 `compaction-basic` 的 preset 若结构变了，需重新核对（见上一条）
 
 ## 目录
 
@@ -141,18 +140,6 @@ cordis.patch.yml    # 关掉 compaction-basic + 插入两行插件
 docs/DETAIL.md      # 设计细节、提醒策略、换窗语义
 locale/ icon.svg    # 插件页标题/描述与图标
 ```
-
-## 版本历史
-
-每个版本**修了什么 / 改了什么**见 [CHANGELOG.md](CHANGELOG.md)：
-
-| 版本 | 日期 | 要点 |
-| --- | --- | --- |
-| **0.1.4** | 2026-12-23 | 修复：折叠路径也遵守「省略沿用上一版」（0.1.1 只修了写入校验路径） |
-| 0.1.3 | 2026-12-23 | `requireNote` 闸门默认打开；补多 preset 核对记录 |
-| 0.1.2 | 2026-12-23 | 工具描述同步并集新语义（同 0.1.1 内容，重新发版解决缓存问题） |
-| 0.1.1 | 2026-12-23 | 修复：并集清空省略整段、闸门在超限时卡死；上限放宽 4500；197 项自检 |
-| 0.1.0 | 2026-12-13 | 首个公开版本：便签 + 换窗 + 提醒 + 闸门（默认关） |
 
 ## License
 

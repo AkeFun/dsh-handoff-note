@@ -46,7 +46,7 @@
 便签一旦存在，合并结果仍无事实就是硬伤，照旧拒绝。
 
 `read_pointers` 里如果全是自由文本（既没有 `#L`、也没有 `seq=`、也没有路径分隔符），会提示「指针看起来不可回捞」，
-但仍然保存。容量 = `min(maxNoteChars, 窗口 × maxNoteRatio)`，默认 3000 字 / 10%（本 profile 的 patch 设成 4500；实盘 3000 字下长任务 34 次写入里有 10 次撞顶被拒）：16K 窗口 1600 字、
+但仍然保存。容量 = `min(maxNoteChars, 窗口 × maxNoteRatio)`，默认 3000 字 / 10%（本包 patch 设成 4500；长任务下 3000 字容易撞顶被拒）：16K 窗口 1600 字、
 32K 窗口 3200 被 3000 硬上限截住（实际约 9.4%，属预期）、8K 窗口 800 字。
 
 **容量也算在「写完之后实际生效的便签」上**（默认并集会把旧条目并进来）。并集 + 固定预算长任务后期一定撞顶，
@@ -79,16 +79,7 @@ DSH 不允许插件在会话里追加新类型的事件，所以插件不另存�
 
 `import` 与 `write` 一样走字段/容量校验，写进日志的是一条 `import` 调用，所以重放、恢复后结果一致。
 
-原会话已经大到发不出消息（例如超出请求上限、报 413）时，也可以在外部离线抽：
-`_extract_note.mjs` 按 zstd 帧解开会话日志，取出最后一次 `write`/`import` 的便签并输出 JSON。
-脚本在 DSH 工作目录里，用法示例：
-
-```powershell
-$env:ELECTRON_RUN_AS_NODE='1'
-& "C:\Users\Administrator\AppData\Local\Programs\DeepSeek Harness\DeepSeek Harness.exe" `
-  _extract_note.mjs "C:\Users\Administrator\.dsh\sessions\<工作区>\session-<id>" --out handoff-note-<id>.json
-```
-
+原会话已经大到发不出消息（例如超出请求上限、报 413）时，也可以用外部脚本离线抽：按 zstd 帧解开会话日志，取出最后一次 `write`/`import` 的便签并输出 JSON。
 拿到 JSON 后在新会话里 `import`，旧会话的目标、事实、改动、死路、下一步就继承过来了。
 
 ## 什么时候触发

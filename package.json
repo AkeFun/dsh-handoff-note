@@ -23,8 +23,7 @@
     "test/*.mjs",
     "icon.svg",
     "cordis.patch.yml",
-    "README.md",
-    "CHANGELOG.md"
+    "README.md"
   ],
   "icon": "./icon.svg",
   "dsh": {

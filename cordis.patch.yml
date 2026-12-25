@@ -17,7 +17,7 @@
       name: 'dsh-handoff-note'
       config:
         pressureThreshold: 0.7
-        # 便签上限：默认 3000 字；实盘 34 次写入有 10 次撞顶被拒（r31 还丢过整段），
+        # 便签上限：默认 3000 字；长任务下容易撞顶被拒，
         # 1M 窗口下放宽到 4500 字更够用（仍受「窗口 10%」截断）。
         maxNoteChars: 4500
     - id: handoff-window

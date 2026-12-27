@@ -2,7 +2,7 @@
   "name": "dsh-handoff-note",
   "version": "0.1.7",
   "private": true,
-  "description": "便签纸：长程任务的交接快照 + 换窗。把任务状态写成结构化便签，随每次请求放进系统提示；上下文满时按便签换窗（清空历史、只装原始任务+便签+上一轮回复+归档指针，不调模型），照着便签继续做。",
+  "description": "便签纸：DeepSeek Harness 长任务记忆插件——把任务状态写成结构化便签，随每次请求带上；上下文满时按便签重建窗口，不调用模型。",
   "type": "module",
   "main": "./index.js",
   "exports": {

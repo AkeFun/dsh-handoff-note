@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Handoff note",
-    "description": "A sticky-note handoff + context window swap for long tasks: the task state is written as a structured note and carried in every request, so work continues after compression or a context reset.",
+    "description": "A handoff note for long-running tasks: the task state is kept as a structured note in every request, and a full context window is rebuilt from that note instead of an LLM summary.",
     "detail": "docs/DETAIL.md"
   }
 }

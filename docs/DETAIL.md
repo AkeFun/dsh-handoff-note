@@ -220,6 +220,8 @@ DSH 不允许插件在会话里追加新类型的事件，所以插件不另存�
 | `allowEmptyFirstFacts` | `true` | 首次写入（还没有上一版）是否允许没有已确认事实。关掉就要求第一条便签必须有事实。 |
 | `remindCooldownTurns` | `2` | 两次提醒（跨轮）的最小间隔轮数；连续未响应时按退避拉长（见下）。 |
 
+**插件页不显示配置表单**：合并入口 `index.js` 显式 `static Config = undefined`，不继承 `BasicCompactionEngine` 的 Config schema——父类那份 schema 列的是宿主的键（quoteRatio、summarizationProvider、modelPolicies、maxTokens …），我们并不用，且缺本插件真正的键；若暴露它，表单里改/保存会写错配置。所有键都走 `cordis.patch.yml`（下面两张表）。
+
 换窗那一半的配置（`window.js` + 宿主压缩引擎读的键）：
 
 | 键 | 默认 | 含义 |

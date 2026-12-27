@@ -16,6 +16,13 @@ export class HandoffNotePlugin extends HandoffWindowEngine {
   // 依赖 = 换窗引擎的（宿主压缩引擎的依赖 + tools），再补上便签那一半需要的。
   static inject = [...new Set([...(HandoffWindowEngine.inject || []), 'systemPrompt', 'commands'])]
 
+  // 不对外暴露配置 schema：父类 BasicCompactionEngine 的 static Config 会被继承，DSH 插件页据此
+  // 生成配置表单——那 20 多个是宿主压缩引擎的键（quoteRatio / summarizationProvider / modelPolicies …），
+  // 我们并不用，反而缺了本插件真正的键（pressureThreshold / maxNoteChars / thresholdRatio / retainTail /
+  // requireNote …）。表单里改/保存只会写错配置。所以这里显式置空：插件页不显示配置表单，
+  // 配置改 profile 的 cordis.patch.yml（键见 README）。代码读取 config 不依赖 schema（与拆两行时一样）。
+  static Config = undefined
+
   constructor(ctx, config = {}) {
     super(ctx, config)
     applyNote(this.ctx, config)

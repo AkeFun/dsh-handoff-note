@@ -5,7 +5,7 @@
 > not an LLM summary — becomes the rebuilt window. No model call at the boundary, and an
 > archive pointer so nothing is ever lost.
 
-当前版本：**0.1.6** · 支持 DSH **0.3.0-rc.4 ~ 0.4.0-rc.1**（实测 rc.5 / 0.4.0-rc.1）· License **MIT**
+当前版本：**0.1.7** · 支持 DSH **0.3.0-rc.4 ~ 0.4.0-rc.1**（实测 rc.5 / 0.4.0-rc.1）· License **MIT**
 
 ---
 
@@ -88,6 +88,8 @@ handoff_note   action:"status"   # 看便签/水位/退避计数
 
 在 profile 的 `cordis.patch.yml` 里给对应行加 `config`。
 
+> 插件页不显示自动生成的配置表单：合并后的插件不对外暴露配置 schema（父类宿主压缩引擎的那份 schema 只有宿主键、没有本插件的键，表单里改会写错配置）。要改配置就改 `cordis.patch.yml`；下面这些键就是全部。
+
 便签那一半的键（`note.js` 读）：
 
 | 键 | 默认 | 含义 |
@@ -135,8 +137,8 @@ handoff_note   action:"status"   # 看便签/水位/退避计数
 - DSH **0.3.0-rc.4 ~ 0.4.0-rc.1** 支持（实测 **0.3.0-rc.5** 与 **0.4.0-rc.1**）；`engines.dsh: ">=0.3.0-rc.4 <0.5.0-0"`
 - 0.4.0-rc.1 适配：宿主压缩引擎在 0.4.0-alpha.1 改了触发公式（不再扣请求输出上限）并把 `retainTail` 默认改成 `false`——本包 patch 显式 `retainTail: true`，保住「保留尾部 16%」；引擎仍继承宿主 `BasicCompactionEngine`、只覆写 `summarize()`，`agent/pre-step`、系统提示段、工具注册等接口在 0.4.0-rc.1 实测可用。若宿主再改 `retainTail` 默认或压缩接口，先看 `handoff_window status` 的「保留尾部」与「引擎自检」两行
 - 纯函数自检 **197 项 ALL PASS**：`node test/_selftest_handoff.mjs`
-- 换窗端到端实测过：`compaction/summary` 里 `provider=handoff-window`、`model=note-assembly`、无 `llmStreamCall`（不调模型）
-- 多 preset：`standard`、`cordis` 实测走本引擎；5 个内置 preset 的压缩组结构相同（同一 `compaction-basic` 行 id 被本 patch 停用，回落到主机引擎）；`chat` / `minimal` / `ptc` 未实测、结构同上。若某个 preset 换了压缩后端行 id，换窗不会接管——升级后看 `handoff_window status` 与 `compaction/summary.provider`
+- 换窗端到端实测过（在 DSH 0.3.0-rc.5 上）：`compaction/summary` 里 `provider=handoff-window`、`model=note-assembly`、无 `llmStreamCall`（不调模型）。**0.4.0-rc.1 上目前只验证到工具 / 提示段 / 提醒 / 自检与配置生效；首次自动换窗（到 80%）尚未发生**——发生后 `compaction/summary.provider` 应为 `handoff-window`、`llm=false`
+- 多 preset：`standard`、`cordis` 在 0.3.0-rc.5 上实测走本引擎；5 个内置 preset 的压缩组结构相同（同一 `compaction-basic` 行 id 被本 patch 停用，回落到主机引擎）；`chat` / `minimal` / `ptc` 未实测、结构同上。0.4.0-rc.1 的 preset 压缩组结构核对过仍同构（待首次实压确认）。若某个 preset 换了压缩后端行 id，换窗不会接管——升级后看 `handoff_window status` 与 `compaction/summary.provider`
 - 已知边界：DSH 升级后请先跑一次 `status` 自检；被本 patch 停用的 `compaction-basic` 与手写 `compaction-basic` 的 preset 若结构变了，需重新核对（见上一条）
 
 ## 目录

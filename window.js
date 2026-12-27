@@ -57,7 +57,13 @@ async function loadBasicEngine() {
 const { BasicCompactionEngine } = await loadBasicEngine()
 
 /** 本引擎自己的配置键（其余原样交给宿主引擎，宿主会拒绝不认识的键）。 */
-const OWN_KEYS = new Set(['maxChars', 'noteInSystemPrompt', 'requireNote', 'requireNoteMaxSkips'])
+const OWN_KEYS = new Set([
+  // 换窗引擎自己的键
+  'maxChars', 'noteInSystemPrompt', 'requireNote', 'requireNoteMaxSkips',
+  // 便签那一半的键（两半合并成同一行插件后共用一份 config；这些不能传给宿主压缩引擎，它会拒绝不认识的键）
+  'enabled', 'pressureThreshold', 'maxNoteChars', 'maxNoteRatio', 'strategy', 'allowEmptyFirstFacts',
+  'remindAfterTurns', 'remindCooldownTurns', 'activityTurns', 'activityMaxChars', 'sectionOrder',
+])
 
 const DEFAULT_WINDOW_CONFIG = Object.freeze({
   // 重建段预算（字符）。设计 §5.5 的便签 10% 之外，这段本身也要小。
@@ -154,12 +160,12 @@ export function buildRebuildText(session, maxChars, noteInSystemPrompt) {
 /**
  * 换窗引擎：行为与 compaction-basic 一致，只是「摘要」变成便签式重建清单。
  *
- * 配置里除宿主的 compaction-basic 键（thresholdRatio / retainRatio / headroomTokens /
- * maxTokens / compactionRetries / maxOverflowRetries / modelPolicies / auto）之外，
+ * 配置里除宿主的 compaction-basic 键（thresholdRatio / retainTail / retainTokens / retainRatio /
+ * headroomTokens / maxTokens / minSummaryTokens / modelPolicies / auto 等）之外，
  * 还认 `maxChars` 与 `noteInSystemPrompt` 两个本引擎自己的键。
  */
 export class HandoffWindowEngine extends BasicCompactionEngine {
-  // 不要把宿主的依赖清单抄死：0.3.0 给基类加了 sessionProjections，我们抄的那份漏了它，
+  // 不要把宿主的依赖清单抄死：宿主 0.3.0 给基类加了 sessionProjections，我们抄的那份漏了它，
   // 基类构造函数直接崩、整行插件不激活（表现为 handoff_window 工具消失）。
   // 这里继承宿主清单，只补自己需要的 tools。
   static inject = [...new Set([...(BasicCompactionEngine.inject || []), 'tools'])]
@@ -286,13 +292,16 @@ export class HandoffWindowEngine extends BasicCompactionEngine {
           if (!session) return '没有可用会话，无法预览换窗。'
           if (action === 'status') {
             const threshold = Math.round(Number(engine.config.thresholdRatio) * 100)
-            const retention = engine.config.retainTokens === undefined
-              ? `${Math.round(Number(engine.config.retainRatio) * 100)}%`
-              : `${engine.config.retainTokens} token`
+            const tailOn = engine.config.retainTail === true
+            const retention = engine.config.retainTokens !== undefined
+              ? `${engine.config.retainTokens} token`
+              : `${Math.round(Number(engine.config.retainRatio) * 100)}%`
             return [
               '换窗策略（handoff-window）',
               `- 触发：上下文到 ${threshold}% 时压缩并换窗（auto=${engine.config.auto === true ? 'on' : 'off'}）`,
-              `- 保留尾部：最近 ${retention} 原样保留，其余换成重建清单`,
+              tailOn
+                ? `- 保留尾部：最近 ${retention} 原样保留，其余换成重建清单`
+                : '- 保留尾部：关（retainTail=false：压缩后只剩重建段，没有原始尾部）',
               `- 重建段预算：${engine.windowConfig.maxChars} 字；便签在系统提示里=${engine.windowConfig.noteInSystemPrompt ? '是（不重复抄）' : '否'}`,
               '- 摘要来源：便签装配，不调用模型（provider=handoff-window）',
               `- 便签闸门：${engine.windowConfig.requireNote

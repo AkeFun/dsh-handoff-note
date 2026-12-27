@@ -5,7 +5,7 @@
 > not an LLM summary — becomes the rebuilt window. No model call at the boundary, and an
 > archive pointer so nothing is ever lost.
 
-当前版本：**0.1.5** · 适配 DSH **0.3.0-rc.1 / 0.3.0-rc.5** · License **MIT**
+当前版本：**0.1.6** · 支持 DSH **0.3.0-rc.4 ~ 0.4.0-rc.1**（实测 rc.5 / 0.4.0-rc.1）· License **MIT**
 
 ---
 
@@ -30,14 +30,20 @@
 **③ 提醒与闸门。**
 水位 / 滚动 / 收尾三档提醒；连续几次提醒都没写就自动退避（2→4→6…封顶 12 轮，提醒里写明「已连续 N 次未写」），避免长任务里一直念。`requireNote` 闸门（代码默认关，**本包 patch 已开**）：没便签就先**推迟压缩**，推迟 3 次后强制放行——绝不因为模型不写而永远不压；上下文接近上限（≥95%）或读不到水位时不推迟，先把当前超限的会话压下来。
 
-## 两个插件行
+## 一个插件：便签 + 换窗（已合并）
 
-| 行 | 职责 |
-| --- | --- |
-| `handoff-note` | 工具 `handoff_note`（写 / 看 / 清空 / 导出 / 导入 / 诊断）+ 系统提示段 + 水位提醒 |
-| `handoff-window` | 继承宿主压缩引擎、只覆写 `summarize()`：把「LLM 摘要」换成便签装配；工具 `handoff_window`（`preview` / `status`） |
+这个包只声明**一行**插件（`id: handoff-note`，模块 `dsh-handoff-note`）——便签和换窗在同一个插件里，插件页只有一个行开关，不用再分辨「该关哪一个」：
 
-`handoff-window` 接管了 `ctx.compaction`，所以 bundle patch 里会同时关掉宿主的 `compaction-basic`（一个上下文只允许一个压缩实现）。只装第一行也能用——那就是「便签 + 宿主自带摘要压缩」的互补模式。
+| 半边 | 代码 | 职责 |
+| --- | --- | --- |
+| 便签 | `note.js` | 工具 `handoff_note`（写 / 看 / 清空 / 导出 / 导入 / 诊断）+ 系统提示段 + 水位/滚动/收尾提醒 + `/handoff` 命令 |
+| 换窗 | `window.js`（`index.js` 继承它，再挂上 `note.js`） | 继承宿主压缩引擎、只覆写 `summarize()`：把「LLM 摘要」换成便签装配；工具 `handoff_window`（`preview` / `status`） |
+
+两半共用同一份 config（便签键 + 换窗键 + 宿主压缩引擎键，见下面「配置」）。
+
+换窗接管了 `ctx.compaction`，所以 bundle patch 里会同时关掉宿主的 `compaction-basic`（一个上下文只允许一个压缩实现）。**停用或回退，请用插件列表/详情页顶部的总开关（整包停用）**——那会把 bundle patch 一起撤掉：宿主 `compaction-basic` 回来（宿主 LLM 摘要），便签工具/提示段/提醒一起停。
+
+**别用详情页里那一行的行内开关来停用**：它只把这一行设为 disabled，bundle 的 patch 仍然生效，`compaction-basic` 不会回来——结果是没有压缩引擎。要「便签 + 宿主摘要压缩」的组合，按下面「回退到宿主摘要压缩」改 patch 后重装。
 
 ## 换窗时到底装回什么
 
@@ -82,7 +88,7 @@ handoff_note   action:"status"   # 看便签/水位/退避计数
 
 在 profile 的 `cordis.patch.yml` 里给对应行加 `config`。
 
-便签行（`handoff-note`）：
+便签那一半的键（`note.js` 读）：
 
 | 键 | 默认 | 含义 |
 | --- | --- | --- |
@@ -94,12 +100,13 @@ handoff_note   action:"status"   # 看便签/水位/退避计数
 | `allowEmptyFirstFacts` | `true` | 第一条便签是否允许没有「已确认事实」 |
 | `activityTurns` / `activityMaxChars` | `6` / `800` | 提醒里附带「最近几轮工具成功/失败」的窗口与字数 |
 
-换窗行（`handoff-window`）：
+换窗那一半的键（`window.js` 与宿主压缩引擎读）：
 
 | 键 | 默认 | 含义 |
 | --- | --- | --- |
 | `thresholdRatio` | `0.8` | 上下文占比到多少触发压缩 |
-| `retainRatio` | `0.16` | 最近多少比例原样保留 |
+| `retainTail` | 宿主 0.4 默认 `false`；**本 patch 设 `true`** | 换窗时是否保留一段原始尾部（`true` 才会用 `retainRatio`） |
+| `retainRatio` | `0.16` | 最近多少比例原样保留（需 `retainTail: true`；本 patch 已开） |
 | `maxChars` | `2000` | 重建段预算 |
 | `noteInSystemPrompt` | `true` | 便签是否已在系统提示里；`false` 时重建段附便签全文 |
 | `requireNote` | `false`（本 patch 设 `true`） | 没便签先推迟压缩的闸门；水位 ≥95% 或读不到水位时不推迟 |
@@ -108,21 +115,25 @@ handoff_note   action:"status"   # 看便签/水位/退避计数
 
 ## 回退到宿主摘要压缩
 
+把 bundle 的 `cordis.patch.yml` 改成下面这样（只留便签那一半，不加载换窗引擎），然后 `remove_bundle` → `install_bundle` 重装：
+
 ```yaml
 - id: compaction-basic
-  disabled: false          # 改回 false
+  disabled: false          # 改回 false：宿主摘要压缩回来
 - insert:
     - id: handoff-note
-      name: 'dsh-handoff-note'
-      config: { pressureThreshold: 0.7 }
-    # handoff-window 这一行删掉
+      name: 'dsh-handoff-note/note'   # 只加载便签模块（不接管压缩）
+      config:
+        pressureThreshold: 0.7
+        maxNoteChars: 4500
 ```
 
-改完 `remove_bundle` → `install_bundle` 重装即可，便签历史不受影响。
+改完重装即可，便签历史不受影响。整包停用（插件页总开关）则连便签一起关、回到纯宿主摘要。
 
 ## 兼容与验证
 
-- DSH **0.3.0-rc.1** 与 **0.3.0-rc.5** 实测通过（升级到 rc.5 后换窗与自检照常）；`engines.dsh: ">=0.3.0-rc.1 <0.4.0-0"`
+- DSH **0.3.0-rc.4 ~ 0.4.0-rc.1** 支持（实测 **0.3.0-rc.5** 与 **0.4.0-rc.1**）；`engines.dsh: ">=0.3.0-rc.4 <0.5.0-0"`
+- 0.4.0-rc.1 适配：宿主压缩引擎在 0.4.0-alpha.1 改了触发公式（不再扣请求输出上限）并把 `retainTail` 默认改成 `false`——本包 patch 显式 `retainTail: true`，保住「保留尾部 16%」；引擎仍继承宿主 `BasicCompactionEngine`、只覆写 `summarize()`，`agent/pre-step`、系统提示段、工具注册等接口在 0.4.0-rc.1 实测可用。若宿主再改 `retainTail` 默认或压缩接口，先看 `handoff_window status` 的「保留尾部」与「引擎自检」两行
 - 纯函数自检 **197 项 ALL PASS**：`node test/_selftest_handoff.mjs`
 - 换窗端到端实测过：`compaction/summary` 里 `provider=handoff-window`、`model=note-assembly`、无 `llmStreamCall`（不调模型）
 - 多 preset：`standard`、`cordis` 实测走本引擎；5 个内置 preset 的压缩组结构相同（同一 `compaction-basic` 行 id 被本 patch 停用，回落到主机引擎）；`chat` / `minimal` / `ptc` 未实测、结构同上。若某个 preset 换了压缩后端行 id，换窗不会接管——升级后看 `handoff_window status` 与 `compaction/summary.provider`
@@ -131,12 +142,13 @@ handoff_note   action:"status"   # 看便签/水位/退避计数
 ## 目录
 
 ```
-index.js            # 便签行：工具、系统提示段、提醒、命令
-window.js           # 换窗行：继承宿主压缩引擎，覆写 summarize()
+index.js            # 插件入口（唯一一行）：继承换窗引擎 + 挂上便签那一半
+note.js             # 便签那一半：工具、系统提示段、提醒、命令
+window.js           # 换窗那一半：继承宿主压缩引擎，覆写 summarize()
 lib/handoff.js      # 纯函数：字段规范、折叠、校验、评分、渲染
 lib/window.js       # 纯函数：重建清单装配、便签闸门决策
 test/_selftest_handoff.mjs   # 197 项纯函数自检
-cordis.patch.yml    # 关掉 compaction-basic + 插入两行插件
+cordis.patch.yml    # 关掉 compaction-basic + 插入一行插件（便签+换窗合并）
 docs/DETAIL.md      # 设计细节、提醒策略、换窗语义
 locale/ icon.svg    # 插件页标题/描述与图标
 ```

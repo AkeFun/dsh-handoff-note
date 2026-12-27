@@ -5,9 +5,12 @@
 #   2) handoff-window 换窗：继承宿主压缩引擎，把「摘要式压缩」换成设计文档 §6 的
 #      「写便签 → 归档 → 清空 → 只装原始任务 + 便签 + 上一轮最后回复 + 归档指针」
 #
+# 便签纸是**一行插件**：同一个插件（dsh-handoff-note）同时提供便签（工具 / 系统提示段 / 提醒 / 命令）
+# 与换窗（接管压缩：继承宿主 BasicCompactionEngine，只覆写 summarize()，不调模型）。
+#
 # 换窗接管了 ctx.compaction，所以同一上下文里必须把宿主的 compaction-basic 关掉
-# （一个上下文只允许一个压缩实现）。回退办法：把第一行 disabled 改成 false，
-# 再把 handoff-window 那行删掉，然后重装这个 bundle。
+# （一个上下文只允许一个压缩实现）。回退办法见 README「回退到宿主摘要压缩」：
+# 把下面 disabled 改成 false，再把这一行换成只留便签（window.js 不加载）——或者直接整包停用。
 #
 # 便签的水位提醒设在 0.7：比换窗阈值 0.8 早一步，保证「先写便签、再换窗」。
 - id: compaction-basic
@@ -16,15 +19,16 @@
     - id: handoff-note
       name: 'dsh-handoff-note'
       config:
+        # --- 便签 ---
         pressureThreshold: 0.7
-        # 便签上限：默认 3000 字；长任务下容易撞顶被拒，
-        # 1M 窗口下放宽到 4500 字更够用（仍受「窗口 10%」截断）。
+        # 便签上限：默认 3000 字；长任务下容易撞顶被拒，1M 窗口下放宽到 4500 字更够用（仍受「窗口 10%」截断）。
         maxNoteChars: 4500
-    - id: handoff-window
-      name: 'dsh-handoff-note/window'
-      config:
-        # 与宿主默认一致：满 80% 触发，最近 16% 原样保留（设计 §4 EoCC / §5.5）。
+        # --- 换窗（接管压缩）---
+        # 满 80% 触发，最近 16% 原样保留（设计 §4 EoCC / §5.5）。
+        # 宿主 0.4.0-alpha.1 起 retainTail 默认 false（只在摘要里引用近期对话，不保留原始尾部）；
+        # 换窗要「保留尾部再换窗」必须显式 retainTail: true，否则 16% 设置会被忽略。
         thresholdRatio: 0.8
+        retainTail: true
         retainRatio: 0.16
         # 重建段自己的预算（字符）；便签在系统提示里，不重复抄。
         maxChars: 2000

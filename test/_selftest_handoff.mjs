@@ -2,6 +2,7 @@
 // （没装 node 时用 DSH 自带 Electron：$env:ELECTRON_RUN_AS_NODE=1; & "DeepSeek Harness.exe" test/_selftest_handoff.mjs）
 import {
   archivePointer,
+  autoArchiveNote,
   checkCompleteness,
   completenessLine,
   createNoteStore,
@@ -17,17 +18,21 @@ import {
   normalizeWrite,
   parseImportedNote,
   qualityLine,
+  redactSensitiveNote,
   reminderCooldown,
   reminderFor,
   reminderKind,
   renderActivity,
   renderNote,
   sacReminderFor,
+  scanSensitive,
   scoreNote,
+  sensitiveWarning,
   shrinkWarning,
   validateWrite,
 } from '../lib/handoff.js'
 import { assembleRebuild, decideNoteGate, DEFAULT_REQUIRE_NOTE_MAX_SKIPS, firstUserText, lastAssistantText } from '../lib/window.js'
+import { HandoffWindowEngine } from '../window.js'
 import { describeTelemetry } from '../index.js'
 
 let failures = 0
@@ -182,15 +187,19 @@ check('超预算注明归档', tiny.includes('归档'))
 
 const state = { note: null, revision: 0, updatedSeq: null, updatedTurn: 0 }
 check('没便签+高水位→写便签提醒', String(reminderFor({ state, ratio: 0.85, config: cfg, turn: 5, goalCompleted: false })).includes('还没有交接便签'))
-check('没便签+低水位+轮次够→兜底提醒', String(reminderFor({ state, ratio: 0.3, config: cfg, turn: 7, goalCompleted: false })).includes('已经跑了 7 轮'))
+// 0.1.8：轮次类提醒有水位地板（默认 pressureThreshold×0.75）——短会话/后台房间不再被轮次催。
+check('没便签+低水位+轮次够→不提醒（地板挡住）', reminderFor({ state, ratio: 0.3, config: cfg, turn: 7, goalCompleted: false }) === null)
+check('没便签+过地板+轮次够→兜底提醒（把地板调低才单独出现）',
+  String(reminderFor({ state, ratio: 0.5, config: normalizeConfig({ remindTurnFloor: 0.5 }), turn: 7, goalCompleted: false })).includes('已经跑了 7 轮'))
 check('没便签+低水位+轮次不够→不提醒', reminderFor({ state, ratio: 0.3, config: cfg, turn: 2, goalCompleted: false }) === null)
 const freshState = { ...folded, updatedTurn: 9 }
 check('有便签+刚更新+低水位→不提醒', reminderFor({ state: freshState, ratio: 0.5, config: cfg, turn: 9, goalCompleted: false }) === null)
 check('有便签+高水位→更新提醒', String(reminderFor({ state: freshState, ratio: 0.9, config: cfg, turn: 9, goalCompleted: false })).includes('更新便签'))
 const staleState = { ...folded, updatedTurn: 5 }
-const staleBody = String(reminderFor({ state: staleState, ratio: 0.5, config: cfg, turn: 12, goalCompleted: false }))
-check('便签久未更新+低水位→轮次提醒', staleBody.includes('没更新'), staleBody.slice(0, 60))
-check('提醒可附带自动记录', String(reminderFor({ state: staleState, ratio: 0.5, config: cfg, turn: 12, goalCompleted: false, activityText: '本阶段自动记录' })).includes('本阶段自动记录'))
+check('便签久未更新+低水位（地板下）→不提醒', reminderFor({ state: staleState, ratio: 0.3, config: cfg, turn: 12, goalCompleted: false }) === null)
+const staleBody = String(reminderFor({ state: staleState, ratio: 0.7, config: cfg, turn: 12, goalCompleted: false }))
+check('便签久未更新+水位过地板→滚动提醒', staleBody.includes('没更新'), staleBody.slice(0, 60))
+check('提醒可附带自动记录', String(reminderFor({ state: staleState, ratio: 0.7, config: cfg, turn: 12, goalCompleted: false, activityText: '本阶段自动记录' })).includes('本阶段自动记录'))
 check('D8 sac 文案（无便签）', sacReminderFor({ state, turn: 3 }).includes('还没有交接便签'))
 check('D8 sac 文案（有便签）', sacReminderFor({ state: freshState, turn: 12 }).includes('刚完成一步工具动作'))
 
@@ -454,9 +463,14 @@ check('updatedTurn 记录所在轮次', foldNote([{ seq: 40, type: 'tool/call', 
 
   const emptyState = { note: null, revision: 0, updatedTurn: 0 }
   check('无便签近水位→urgent', reminderKind({ state: emptyState, ratio: 0.65, config: cfg, turn: 2, goalCompleted: false }) === 'urgent')
-  check('无便签多轮→turn', reminderKind({ state: emptyState, ratio: 0.1, config: cfg, turn: 10, goalCompleted: false }) === 'turn')
+  check('无便签多轮+水位在地板下→不提醒', reminderKind({ state: emptyState, ratio: 0.1, config: cfg, turn: 10, goalCompleted: false }) === null)
+  check('无便签多轮+调低地板→turn',
+    reminderKind({ state: emptyState, ratio: 0.5, config: normalizeConfig({ remindTurnFloor: 0.5 }), turn: 10, goalCompleted: false }) === 'turn')
   check('有便签高水位→pressure', reminderKind({ state: { note: mergeFirst, updatedTurn: 10 }, ratio: 0.85, config: cfg, turn: 11, goalCompleted: false }) === 'pressure')
-  check('有便签久未更新→stale', reminderKind({ state: { note: mergeFirst, updatedTurn: 1 }, ratio: 0.2, config: cfg, turn: 9, goalCompleted: false }) === 'stale')
+  check('有便签久未更新+水位在地板下→不提醒',
+    reminderKind({ state: { note: mergeFirst, updatedTurn: 1 }, ratio: 0.2, config: cfg, turn: 9, goalCompleted: false }) === null)
+  check('有便签久未更新+水位过地板→stale',
+    reminderKind({ state: { note: mergeFirst, updatedTurn: 1 }, ratio: 0.7, config: cfg, turn: 9, goalCompleted: false }) === 'stale')
   check('goal_done→goal 提醒', reminderKind({ state: { note: { ...mergeFirst, goalDone: true }, updatedTurn: 9 }, ratio: 0.2, config: cfg, turn: 10, goalCompleted: true }) === 'goal')
 
   const trimCfg = normalizeConfig({ maxNoteChars: 1200 })
@@ -536,7 +550,8 @@ check('updatedTurn 记录所在轮次', foldNote([{ seq: 40, type: 'tool/call', 
     acceptedThenRejected.note?.taskGoal === 'g' && acceptedThenRejected.revision === 1,
     `revision=${acceptedThenRejected.revision}`)
 
-  // V4#7 / V5：并集超限 → 拒绝，报的字数是合并后的字数，文案给「事实摘要」与 replace 两条出路
+  // V4#7 / V5（0.1.8）：并集超限 → 先自动归档最旧的旧条目，新写的内容保留；
+  // 只有新写的内容自己就超限（归档也放不下）才拒绝。
   const fatBase = validateWrite({
     action: 'write',
     task_goal: 'g',
@@ -549,25 +564,37 @@ check('updatedTurn 记录所在轮次', foldNote([{ seq: 40, type: 'tool/call', 
     immediate_next_step: 'step two',
     established_facts: ['y'.repeat(1500)],
   }, cfg, lim, { previous: fatBase })
-  const mergedChars = JSON.stringify(mergeNote(fatBase, {
-    taskGoal: 'g',
-    immediateNextStep: 'step two',
-    facts: ['y'.repeat(1500)],
-    constraints: [],
-    changes: [],
-    deadEnds: [],
-    nextPlan: [],
-    readPointers: [],
-    stateSnapshot: [],
-    goalDone: false,
-    noteId: '',
-  })).length
-  check('V5 并集超限→拒绝且报合并后字数',
-    overUnion.note === null && overUnion.chars === mergedChars && overUnion.problems[0].includes(`便签 ${mergedChars} 字`),
-    `chars=${overUnion.chars} merged=${mergedChars}`)
-  check('V5 拒绝文案给「事实摘要」与 replace 两条出路',
-    overUnion.problems[0].includes('事实摘要') && overUnion.problems[0].includes('mode:"replace"'),
-    overUnion.problems[0])
+  check('V5 并集超限→自动归档旧事实、新写的事实保留',
+    Boolean(overUnion.note) && overUnion.problems.length === 0
+      && overUnion.note.facts.length === 1 && overUnion.note.facts[0] === 'y'.repeat(1500)
+      && overUnion.archived?.facts === 1 && overUnion.chars <= 3000,
+    JSON.stringify({ problems: overUnion.problems, archived: overUnion.archived, chars: overUnion.chars }))
+  check('V5 自动归档在 warnings 里说明', overUnion.warnings.some((line) => line.includes('自动归档')), JSON.stringify(overUnion.warnings))
+  const hugeNew = validateWrite({
+    action: 'write',
+    task_goal: 'g',
+    immediate_next_step: 'step',
+    established_facts: ['a'.repeat(1400), 'b'.repeat(1400), 'c'.repeat(1400)],
+  }, cfg, lim, { previous: fatBase })
+  check('V5 新写内容自己超限→拒绝且给「事实摘要」与 replace 两条出路',
+    hugeNew.note === null && hugeNew.problems[0].includes('超过上限')
+      && hugeNew.problems[0].includes('事实摘要') && hugeNew.problems[0].includes('mode:"replace"')
+      && hugeNew.problems[0].includes('仍放不下'),
+    hugeNew.problems[0])
+
+  // 折叠一致性：带 archiveCap 的折叠与写入用同一套自动归档（工具报告的结果 = 从日志折叠的结果）。
+  const capLog = [
+    { seq: 300, type: 'tool/call', data: { name: 'handoff_note', callId: 'v5a', turn: 1, arguments: JSON.stringify({ action: 'write', task_goal: 'g', immediate_next_step: 'step one', established_facts: ['x'.repeat(1500)] }) } },
+    { seq: 301, type: 'tool/result', data: { turn: 1, message: { toolCallId: 'v5a', isError: false } } },
+    { seq: 302, type: 'tool/call', data: { name: 'handoff_note', callId: 'v5b', turn: 2, arguments: JSON.stringify({ action: 'write', task_goal: 'g', immediate_next_step: 'step two', established_facts: ['y'.repeat(1500)] }) } },
+    { seq: 303, type: 'tool/result', data: { turn: 2, message: { toolCallId: 'v5b', isError: false } } },
+  ]
+  const foldedCap = foldNote(capLog, { archiveCap: 3000 })
+  check('V5 带 archiveCap 折叠：旧事实归档、新事实保留',
+    Boolean(foldedCap.note) && foldedCap.note.facts.length === 1 && foldedCap.note.facts[0] === 'y'.repeat(1500),
+    JSON.stringify(foldedCap.note && foldedCap.note.facts.map((f) => f.slice(0, 1))))
+  check('V5 不传 archiveCap 时折叠保持旧行为（两条事实都在）',
+    foldNote(capLog).note.facts.length === 2)
 }
 
 // --- V2 goal 提醒只念一次、且不遮蔽水位/滚动提醒 ---------------------------
@@ -581,7 +608,7 @@ check('updatedTurn 记录所在轮次', foldNote([{ seq: 40, type: 'tool/call', 
   check('V2 goal 不遮蔽 pressure',
     reminderKind({ state: goalState, ratio: 0.9, config: cfg, turn: 10, goalCompleted: true }) === 'pressure')
   check('V2 goal 不遮蔽 stale',
-    reminderKind({ state: { ...goalState, updatedTurn: 1 }, ratio: 0.2, config: cfg, turn: 20, goalCompleted: true }) === 'stale')
+    reminderKind({ state: { ...goalState, updatedTurn: 1 }, ratio: 0.7, config: cfg, turn: 20, goalCompleted: true }) === 'stale')
   // 响过一次后水位抬到阈值 → pressure 能恢复
   check('V2 响过后 pressure 能恢复',
     reminderKind({ state: goalState, ratio: 0.85, config: cfg, turn: 12, goalCompleted: false }) === 'pressure')
@@ -704,9 +731,9 @@ check('updatedTurn 记录所在轮次', foldNote([{ seq: 40, type: 'tool/call', 
   check('退避：高水位/收尾不退避', reminderCooldown(cfg, 9, true) === 2)
 
   const staleStateV = { ...folded, updatedTurn: 1 }
-  const quiet = String(reminderFor({ state: staleStateV, ratio: 0.3, config: cfg, turn: 12, goalCompleted: false }))
+  const quiet = String(reminderFor({ state: staleStateV, ratio: 0.7, config: cfg, turn: 12, goalCompleted: false }))
   check('退避：少量未响应不啰嗦', !quiet.includes('连续'))
-  const noisy = String(reminderFor({ state: staleStateV, ratio: 0.3, config: cfg, turn: 12, goalCompleted: false, unanswered: 4 }))
+  const noisy = String(reminderFor({ state: staleStateV, ratio: 0.7, config: cfg, turn: 12, goalCompleted: false, unanswered: 4 }))
   check('退避：连续未响应时说明节奏', noisy.includes('连续 4 次提醒未写'))
   check('退避：说明里保留「水位仍会提醒」', noisy.includes('上下文到水位仍会提醒'))
 }
@@ -736,6 +763,145 @@ check('updatedTurn 记录所在轮次', foldNote([{ seq: 40, type: 'tool/call', 
     decideNoteGate({ requireNote: true, hasNote: false, skips: 0, nearLimit: false }).action === 'defer')
 }
 
+// --- 0.1.8：超预算裁剪从最旧删（新事实/新死路优先保留）----------------------
+{
+  const newestFacts = {
+    ...folded.note,
+    constraints: [], changes: [], deadEnds: [], nextPlan: [], readPointers: [], stateSnapshot: [],
+    facts: Array.from({ length: 8 }, (_, i) => `fact-${i}-` + 'z'.repeat(90)),
+  }
+  const rf = renderNote(newestFacts, { maxChars: 650, revision: 2, updatedSeq: 50, archivePointer: 'dsh-session:s#seq=50' })
+  check('裁剪删最旧：最新事实保留、最旧事实被省略并注明归档',
+    rf.includes('fact-7') && !rf.includes('fact-0') && rf.includes('另有'), rf.slice(0, 420))
+  const newestDead = {
+    ...folded.note,
+    constraints: [], changes: [], nextPlan: [], readPointers: [], stateSnapshot: [],
+    facts: ['保留事实'],
+    deadEnds: Array.from({ length: 6 }, (_, i) => `dead-${i}-` + 'y'.repeat(90)),
+  }
+  const rd = renderNote(newestDead, { maxChars: 650, revision: 2, updatedSeq: 51, archivePointer: 'dsh-session:s#seq=51' })
+  check('裁剪删最旧：最新死路保留、最旧死路被省略', rd.includes('dead-5') && !rd.includes('dead-0'), rd.slice(0, 420))
+  check('裁剪删最旧：段首四行仍在', rf.startsWith('## 便签纸 · 交接快照') && rd.startsWith('## 便签纸 · 交接快照'))
+}
+
+// --- 0.1.8：提醒收窄（轮次地板 + 后台 preset 跳过）---------------------------
+{
+  const floorCfg = normalizeConfig({})
+  check('提醒地板：默认 0.75、后台跳过列表可配',
+    floorCfg.remindTurnFloor === 0.75 && Array.isArray(floorCfg.remindSkipPresets) && floorCfg.remindSkipPresets.length === 0)
+  check('提醒地板：remindSkipPresets 解析数组/逗号串并去重',
+    JSON.stringify(normalizeConfig({ remindSkipPresets: ['fishbowl-town', ' fishbowl-town ', 'x'] }).remindSkipPresets) === JSON.stringify(['fishbowl-town', 'x'])
+      && JSON.stringify(normalizeConfig({ remindSkipPresets: 'a, b' }).remindSkipPresets) === JSON.stringify(['a', 'b']))
+  const noNote = { note: null, revision: 0, updatedTurn: 0 }
+  const noteState = { note: { ...folded.note, facts: ['f'] }, revision: 1, updatedTurn: 1 }
+  check('提醒地板：无便签轮次够但水位在地板下→不提醒', reminderKind({ state: noNote, ratio: 0.59, config: floorCfg, turn: 9, goalCompleted: false }) === null)
+  check('提醒地板：有便签久未更新但水位在地板下→不提醒（短会话不再被滚轮催）',
+    reminderKind({ state: noteState, ratio: 0.59, config: floorCfg, turn: 20, goalCompleted: false }) === null)
+  check('提醒地板：到阈值仍照常 pressure', reminderKind({ state: noteState, ratio: 0.8, config: floorCfg, turn: 20, goalCompleted: false }) === 'pressure')
+  check('提醒地板：无便签近水位仍 urgent', reminderKind({ state: noNote, ratio: 0.61, config: floorCfg, turn: 2, goalCompleted: false }) === 'urgent')
+  check('提醒地板：可关（0 = 旧行为）',
+    reminderKind({ state: noteState, ratio: 0.2, config: normalizeConfig({ remindTurnFloor: 0 }), turn: 20, goalCompleted: false }) === 'stale')
+}
+
+// --- 0.1.8：便签闸门在 compactIfNeeded 入口拦截（不抛错、不计宿主失败）-------
+{
+  const BaseProto = Object.getPrototypeOf(HandoffWindowEngine.prototype)
+  const originalCompact = BaseProto.compactIfNeeded
+  let calls = 0
+  BaseProto.compactIfNeeded = async function () { calls += 1; return { ok: true } }
+  try {
+    const makeEngine = (tokens) => {
+      const engine = Object.create(HandoffWindowEngine.prototype)
+      engine.windowConfig = { maxChars: 2000, noteInSystemPrompt: true, requireNote: true, requireNoteMaxSkips: 3 }
+      engine.noteSkips = new WeakMap()
+      engine.telemetry = { assemblies: 0, lastChars: 0, lastAt: 0, noteDefers: 0, noteForced: 0 }
+      engine.ctx = {
+        tokenMeter: { contextPressure: () => ({ pressureTokens: tokens, contextWindow: 1000 }) },
+        logger: { warn() {}, info() {}, debug() {}, error() {} },
+      }
+      return engine
+    }
+    const signal = new AbortController().signal
+    const emptySession = { id: 'gate_s', events: [] }
+    const engine = makeEngine(100)
+    const agent = { session: emptySession }
+    for (let i = 1; i <= 3; i += 1) {
+      calls = 0
+      const r = await engine.compactIfNeeded(agent, 'pressure', signal)
+      check(`闸门：第 ${i} 次无便签自动水位压缩→跳过（返回 null、不调宿主、不抛错）`, r === null && calls === 0, `calls=${calls} r=${JSON.stringify(r)}`)
+    }
+    calls = 0
+    const forced = await engine.compactIfNeeded(agent, 'pressure', signal)
+    check('闸门：跳过 3 次后第 4 次照常压缩（不再靠抛错，宿主也不会先暂停）',
+      calls === 1 && forced && forced.ok === true, `calls=${calls}`)
+    check('闸门：计数清空并记下跳过 3 次 / 强制放行 1 次',
+      (engine.noteSkips.get(emptySession) || 0) === 0 && engine.telemetry.noteForced === 1 && engine.telemetry.noteDefers === 3,
+      JSON.stringify(engine.telemetry))
+    // 补写便签后恢复自动压缩
+    const noteSession = {
+      id: 'gate_n',
+      events: [{ seq: 1, type: 'tool/call', data: { name: 'handoff_note', callId: 'g1', turn: 1, arguments: JSON.stringify({ action: 'write', task_goal: 'g', immediate_next_step: 'n', established_facts: ['f'] }) } }],
+    }
+    calls = 0
+    await engine.compactIfNeeded({ session: noteSession }, 'pressure', signal)
+    check('闸门：补写便签后自动压缩恢复（直接交给宿主）', calls === 1, `calls=${calls}`)
+    // 接近上限（≥95%）时不跳过
+    const near = makeEngine(960)
+    calls = 0
+    await near.compactIfNeeded({ session: { id: 'gate_near', events: [] } }, 'pressure', signal)
+    check('闸门：水位 ≥95% 时无便签也直接压（不跳过）', calls === 1)
+    // context-overflow 恢复不走闸门
+    const ov = makeEngine(100)
+    calls = 0
+    await ov.compactIfNeeded({ session: { id: 'gate_ov', events: [] } }, 'context-overflow', signal)
+    check('闸门：context-overflow 恢复不走闸门（直接压）', calls === 1)
+    // summarize 本身不再抛闸门错：无便签时返回退化重建段
+    const plain = makeEngine(100)
+    const sum = await plain.summarize({}, { session: { id: 'gate_sum', events: [], deriveMessages: () => [] } }, signal)
+    check('summarize 无便签不再抛错（返回退化重建段）',
+      Boolean(sum && Array.isArray(sum.summary) && sum.provider === 'handoff-window')
+        && String(sum.summary[0] && sum.summary[0].text).includes('还没有交接便签'))
+    check('summarize 的 provider/model 哨兵不变', sum.model === 'note-assembly')
+  } finally {
+    BaseProto.compactIfNeeded = originalCompact
+  }
+}
+
+// --- 0.1.8：敏感信息（写入强提示、导出隐去）----------------------------------
+{
+  const dirty = {
+    action: 'write',
+    task_goal: '配置机器人',
+    immediate_next_step: '登录后台',
+    established_facts: ['WebUI 密码：qwerty12345', 'api_key=sk-abcdefghijklmnopqrstuvwxyz', 'token: ghijklmnopqrstuvwxyz'],
+    state_snapshot: ['qq_token=ABCDEF123456'],
+  }
+  const scan = scanSensitive(dirty)
+  check('敏感扫描：命中密码/令牌/密钥前缀', scan.count >= 4 && (scan.kinds.password || 0) >= 1 && (scan.kinds['key-prefix'] || 0) >= 1, JSON.stringify(scan))
+  const clean = scanSensitive({ task_goal: '改登录页', established_facts: ['src/login.tsx#L1-L20'] })
+  check('敏感扫描：普通便签不误报', clean.count === 0, JSON.stringify(clean))
+  const written = validateWrite(dirty, cfg, lim)
+  check('敏感写入：不阻止保存，但 warnings 有强提示',
+    Boolean(written.note) && written.warnings.some((line) => line.includes('疑似敏感信息')), JSON.stringify(written.warnings))
+  const payload = exportNote(written.note)
+  const red = redactSensitiveNote(payload)
+  const json = JSON.stringify(red.note)
+  check('敏感导出：隐去密码/令牌/密钥并计数',
+    red.count >= 3 && json.includes('[已隐去') && !json.includes('qwerty12345')
+      && !json.includes('sk-abcdefghijklmnopqrstuvwxyz') && !json.includes('ghijklmnopqrstuvwxyz'),
+    JSON.stringify({ count: red.count, kinds: red.kinds }))
+  const cleanNote = validateWrite(JSON.parse(write()), cfg, lim).note
+  check('敏感导出：普通便签原样导出（不误伤）',
+    JSON.stringify(redactSensitiveNote(exportNote(cleanNote)).note) === JSON.stringify(exportNote(cleanNote)))
+  const warn = sensitiveWarning(scan)
+  check('敏感提示行给出类别与处置建议', warn.includes('密码') && warn.includes('凭据') && warn.includes('会话日志'), warn.slice(0, 80))
+  check('autoArchiveNote 纯函数：只丢旧条目、至少留一条事实', (() => {
+    const fresh = 'new-1-' + 'y'.repeat(200)
+    const next = { taskGoal: 'g', immediateNextStep: 'n', constraints: [], facts: ['old-1-' + 'x'.repeat(200), 'old-2-' + 'x'.repeat(200), fresh], changes: [], deadEnds: [], nextPlan: [], readPointers: [], stateSnapshot: [] }
+    const out = autoArchiveNote({ next, givenFields: new Set(), provided: { facts: [fresh] }, cap: 400 })
+    return out.note.facts.includes(fresh) && !out.note.facts.includes('old-1-' + 'x'.repeat(200)) && out.note.facts.length >= 1 && out.total >= 1 && out.chars <= 400
+  })())
+}
+
 console.log(failures === 0 ? '\nALL PASS' : `\n${failures} FAILURE(S)`)
 process.exitCode = failures === 0 ? 0 : 1
-

@@ -9,7 +9,8 @@
 // 随 dsh 安装的包不在 profile 的 node_modules 里（实测 ERR_MODULE_NOT_FOUND），
 // 但它们在 app.asar 里，可以通过 file URL 动态 import 到。这里按几种安装布局找，
 // 找不到就抛错让这一行不激活（绝不静默降级成「没有压缩」）。
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { archivePointer, eventsOf, foldNote } from './lib/handoff.js'
@@ -26,35 +27,75 @@ const ENGINE_LAYOUTS = [
   ['app.asar', 'dsh', 'node_modules'],
   ['app', 'dsh', 'node_modules'],
   ['app.asar', 'node_modules'],
+  ['app', 'node_modules'],
+  ['dsh', 'node_modules'],
 ]
+
+/** 宿主 DSH 版本（只用于 status 自检展示；读不到就留空，不影响加载）。 */
+function probeDshVersion(resources) {
+  if (!resources) return ''
+  for (const layout of ENGINE_LAYOUTS) {
+    try {
+      const pkg = JSON.parse(readFileSync(join(resources, ...layout, '@deepseek-ai', 'dsh', 'package.json'), 'utf8'))
+      if (pkg && typeof pkg.version === 'string') return pkg.version
+    } catch {
+      // 换下一个布局。
+    }
+  }
+  return ''
+}
 
 async function loadBasicEngine() {
   const tried = []
   const resources = typeof process.resourcesPath === 'string' ? process.resourcesPath : ''
+  const candidates = []
   if (resources) {
-    for (const layout of ENGINE_LAYOUTS) {
-      const path = join(resources, ...layout, ...ENGINE_PACKAGE)
-      if (!existsSync(path)) {
-        tried.push(`missing ${path}`)
-        continue
+    for (const layout of ENGINE_LAYOUTS) candidates.push(join(resources, ...layout, ...ENGINE_PACKAGE))
+    // 让 Node 从宿主 dsh 包的位置按包名解析一次（打包布局变了也能找到）。
+    try {
+      const req = createRequire(join(resources, 'app.asar', 'dsh', 'node_modules', '@deepseek-ai', 'dsh', 'package.json'))
+      candidates.push(req.resolve('@deepseek-ai/dsh-compaction-basic'))
+    } catch {
+      // 解析不到就继续用固定布局试。
+    }
+  }
+  for (const path of [...new Set(candidates)]) {
+    if (!existsSync(path)) {
+      tried.push(`missing ${path}`)
+      continue
+    }
+    try {
+      const module = await import(pathToFileURL(path).href)
+      const Engine = module && module.BasicCompactionEngine
+      if (typeof Engine !== 'function') throw new Error('模块里没有 BasicCompactionEngine')
+      // 换窗依赖的核心接口：缺一个就说明宿主改了实现，宁可这一行不激活也不要半残接管。
+      if (
+        typeof Engine.prototype.compactIfNeeded !== 'function'
+        || typeof Engine.prototype.compactNow !== 'function'
+        || typeof Engine.prototype.summarize !== 'function'
+      ) {
+        throw new Error('BasicCompactionEngine 接口与预期不符（缺 compactIfNeeded / compactNow / summarize）')
       }
-      try {
-        return await import(pathToFileURL(path).href)
-      } catch (error) {
-        tried.push(`failed ${path}: ${error && error.message ? error.message : error}`)
-      }
+      return { BasicCompactionEngine: Engine, hostPath: path, dshVersion: probeDshVersion(resources) }
+    } catch (error) {
+      tried.push(`failed ${path}: ${error && error.message ? error.message : error}`)
     }
   }
   // 解包/开发版或将来包名可解析时。
   try {
-    return await import('@deepseek-ai/dsh-compaction-basic')
+    const module = await import('@deepseek-ai/dsh-compaction-basic')
+    if (module && typeof module.BasicCompactionEngine === 'function') {
+      return { BasicCompactionEngine: module.BasicCompactionEngine, hostPath: '(bare)', dshVersion: probeDshVersion(resources) }
+    }
+    tried.push('bare: 模块里没有 BasicCompactionEngine')
   } catch (error) {
     tried.push(`bare: ${error && error.message ? error.message : error}`)
   }
   throw new Error(`handoff-window: 找不到宿主压缩引擎（dsh-compaction-basic）。尝试过：${tried.join(' | ')}`)
 }
 
-const { BasicCompactionEngine } = await loadBasicEngine()
+const engineHost = await loadBasicEngine()
+const { BasicCompactionEngine } = engineHost
 
 /** 本引擎自己的配置键（其余原样交给宿主引擎，宿主会拒绝不认识的键）。 */
 const OWN_KEYS = new Set([
@@ -62,7 +103,8 @@ const OWN_KEYS = new Set([
   'maxChars', 'noteInSystemPrompt', 'requireNote', 'requireNoteMaxSkips',
   // 便签那一半的键（两半合并成同一行插件后共用一份 config；这些不能传给宿主压缩引擎，它会拒绝不认识的键）
   'enabled', 'pressureThreshold', 'maxNoteChars', 'maxNoteRatio', 'strategy', 'allowEmptyFirstFacts',
-  'remindAfterTurns', 'remindCooldownTurns', 'activityTurns', 'activityMaxChars', 'sectionOrder',
+  'remindAfterTurns', 'remindCooldownTurns', 'remindTurnFloor', 'remindSkipPresets',
+  'activityTurns', 'activityMaxChars', 'sectionOrder',
 ])
 
 const DEFAULT_WINDOW_CONFIG = Object.freeze({
@@ -208,8 +250,69 @@ export class HandoffWindowEngine extends BasicCompactionEngine {
   }
 
   /**
-   * 唯一的覆写点：不调模型，直接返回「换窗后要装回去的上下文」。
+   * 便签闸门决策（在自动水位压缩的入口调用，不抛异常）。
+   *
+   * 0.1.7 及以前是在 summarize() 里抛错来推迟——但宿主把 summarize 抛错计为一次连续失败
+   * （compactStepPressure 里的 pressureFailures，默认 maxPressureFailures=3）；推迟 3 次后宿主
+   * 就暂停该 agent 的自动压力压缩，插件文档里的「第 4 次强制放行」永远到不了。现在改成在
+   * 宿主计失败之前拦截：推迟只是返回 null（本轮不压），不计任何失败；第 maxSkips+1 次照常压缩。
+   * @returns {{action: 'pass'|'defer'|'force', skips?: number, max?: number}}
+   */
+  _noteGateDecision(session) {
+    const state = foldNote(eventsOf(session) || [])
+    const ratio = readPressureRatio(this.ctx, session)
+    // 已接近/超过上下文上限时不再推迟（水位读不到也按接近上限处理），宁可退化压缩也不卡死。
+    const nearLimit = ratio === null || ratio >= 0.95
+    const decision = gateNote({
+      requireNote: true,
+      hasNote: Boolean(state.note),
+      skips: this.noteSkips.get(session) || 0,
+      maxSkips: this.windowConfig.requireNoteMaxSkips,
+      nearLimit,
+    })
+    if (decision.action === 'defer') {
+      this.noteSkips.set(session, decision.skips)
+      this.telemetry.noteDefers += 1
+      try {
+        this.ctx.logger.warn(
+          `handoff-window: requireNote 已开但会话还没有便签（第 ${decision.skips}/${decision.max} 次跳过自动压缩）；`
+          + '先写一张 handoff_note，下次水位检查照常压缩。',
+        )
+      } catch {
+        // 日志不可用不影响决策。
+      }
+      return decision
+    }
+    this.noteSkips.delete(session)
+    if (decision.action === 'force') {
+      this.telemetry.noteForced += 1
+      try {
+        this.ctx.logger.warn('handoff-window: requireNote 到上限，本次用退化装配压缩（无便签）。')
+      } catch {
+        // 同上。
+      }
+    }
+    return decision
+  }
+
+  /**
+   * 自动压缩入口的覆写：只对 `pressure` 触发做便签闸门。
+   * - 没便签且没到推迟上限：返回 null——本轮跳过压缩；宿主看到 null 不会计失败、不会暂停自动压缩。
+   * - 到上限 / 已有便签 / 接近上限 / context-overflow：直接交给宿主原实现。
+   * 模型切换走的 compactPressure、手动 /compact 走的 compactNow 不经过这里，也不会被闸门拦住。
+   */
+  async compactIfNeeded(agent, trigger, signal) {
+    if (trigger === 'pressure' && this.windowConfig.requireNote && agent && agent.session) {
+      const decision = this._noteGateDecision(agent.session)
+      if (decision.action === 'defer') return null
+    }
+    return super.compactIfNeeded(agent, trigger, signal)
+  }
+
+  /**
+   * 唯一的摘要覆写点：不调模型，直接返回「换窗后要装回去的上下文」。
    * 宿主会用它替换被压缩区间，并做「必须比原内容小」的收敛检查。
+   * 注意：这里**不抛业务异常来做闸门**——那会被宿主计成压缩失败（见 _noteGateDecision）。
    * @param {object} input - 宿主编好的重放输入（系统头 + 被压缩区间的消息）；这里用不到全文。
    * @param {object} agent - 拥有该会话的 agent（取 agent.session）。
    * @returns {Promise<object>} 宿主 SummaryResult 形状。
@@ -217,39 +320,6 @@ export class HandoffWindowEngine extends BasicCompactionEngine {
   async summarize(_input, agent, _signal) {
     const session = agent && agent.session
     if (!session) throw new Error('handoff-window: agent has no session to compact')
-    // 闸门：requireNote 开着且还没便签 → 抛错让宿主本轮放弃压缩（宿主只记 warn、回合继续），
-    // 下一轮再来；推迟到上限就强制放行，避免「不写 → 永不压缩 → 溢出」。
-    if (this.windowConfig.requireNote) {
-      const state = foldNote(eventsOf(session) || [])
-      const ratio = readPressureRatio(this.ctx, session)
-      // 已接近/超过上下文上限（含 context-overflow 恢复）时不再推迟——不然会把已经超限的
-      // 会话卡死；水位读不到也按「接近上限」处理，宁可退化压缩也不卡住。
-      const nearLimit = ratio === null || ratio >= 0.95
-      const decision = gateNote({
-        requireNote: true,
-        hasNote: Boolean(state.note),
-        skips: this.noteSkips.get(session) || 0,
-        maxSkips: this.windowConfig.requireNoteMaxSkips,
-        nearLimit,
-      })
-      if (decision.action === 'defer') {
-        this.noteSkips.set(session, decision.skips)
-        this.telemetry.noteDefers += 1
-        this.ctx.logger.warn(
-          `handoff-window: requireNote 已开但会话还没有便签（第 ${decision.skips}/${decision.max} 次推迟压缩）；`
-          + '提示模型先写一张 handoff_note，再让它压。',
-        )
-        throw new Error(
-          `handoff-window: no handoff note yet (deferring compaction ${decision.skips}/${decision.max}); `
-          + 'write one with handoff_note, then compaction will run next round',
-        )
-      }
-      this.noteSkips.delete(session)
-      if (decision.action === 'force') {
-        this.telemetry.noteForced += 1
-        this.ctx.logger.warn('handoff-window: requireNote 推迟到达上限，强制用退化装配压缩（无便签）。')
-      }
-    }
     const text = buildRebuildText(session, this.windowConfig.maxChars, this.windowConfig.noteInSystemPrompt)
     this.telemetry.assemblies += 1
     this.telemetry.lastChars = text.length
@@ -304,11 +374,12 @@ export class HandoffWindowEngine extends BasicCompactionEngine {
                 : '- 保留尾部：关（retainTail=false：压缩后只剩重建段，没有原始尾部）',
               `- 重建段预算：${engine.windowConfig.maxChars} 字；便签在系统提示里=${engine.windowConfig.noteInSystemPrompt ? '是（不重复抄）' : '否'}`,
               '- 摘要来源：便签装配，不调用模型（provider=handoff-window）',
+              '- 保留尾部的范围：只有自动水位压缩（含模型切换检查）会保留尾部；上下文溢出恢复与手动 /compact 由宿主实现，不保留原始尾部（只有重建段/摘要）。',
               `- 便签闸门：${engine.windowConfig.requireNote
-                ? `开（没便签先推迟压缩，最多 ${engine.windowConfig.requireNoteMaxSkips} 次后强制放行；本进程推迟 ${engine.telemetry.noteDefers} 次 / 强制放行 ${engine.telemetry.noteForced} 次）`
+                ? `开（自动水位压缩时没便签先跳过本次、最多跳过 ${engine.windowConfig.requireNoteMaxSkips} 次后强制放行；跳过只是返回 null、不抛错也不计宿主的失败重试，本进程已跳过 ${engine.telemetry.noteDefers} 次 / 强制放行 ${engine.telemetry.noteForced} 次）`
                 : '关（没便签也照常压缩，退化成「原始任务 + 上一轮回复 + 归档」）'}`,
               `- 引擎自检：ctx.compaction ${engine._ownsCompaction() ? '= 本引擎（已接管）' : '不是本引擎（异常，可能有第二个压缩实现）'}；` +
-                '宿主 compaction-basic 应由 patch 关闭（关掉它才不会两个实现抢同一个服务）。',
+                `宿主 compaction-basic 应由 patch 关闭（关掉它才不会两个实现抢同一个服务）；宿主 DSH 版本：${engineHost.dshVersion || '未知'}；引擎来源：${engineHost.hostPath}。`,
               `- 本进程已装配 ${engine.telemetry.assemblies} 次${engine.telemetry.assemblies > 0 ? `（最近一次 ${engine.telemetry.lastChars} 字）` : ''}`,
             ].join('\n')
           }

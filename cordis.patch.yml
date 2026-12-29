@@ -1,18 +1,15 @@
 # 便签纸交接快照 + 换窗 —— DSH bundle patch
 #
-# 两个 Host 插件行：
-#   1) handoff-note   便签：工具 + 系统提示段 + 水位提醒
-#   2) handoff-window 换窗：继承宿主压缩引擎，把「摘要式压缩」换成设计文档 §6 的
-#      「写便签 → 归档 → 清空 → 只装原始任务 + 便签 + 上一轮最后回复 + 归档指针」
-#
-# 便签纸是**一行插件**：同一个插件（dsh-handoff-note）同时提供便签（工具 / 系统提示段 / 提醒 / 命令）
-# 与换窗（接管压缩：继承宿主 BasicCompactionEngine，只覆写 summarize()，不调模型）。
+# 一行插件（dsh-handoff-note）：便签（工具 / 系统提示段 / 提醒 / 命令）+ 换窗（接管压缩：
+# 继承宿主 BasicCompactionEngine，只覆写 summarize()，不调用模型）。
 #
 # 换窗接管了 ctx.compaction，所以同一上下文里必须把宿主的 compaction-basic 关掉
-# （一个上下文只允许一个压缩实现）。回退办法见 README「回退到宿主摘要压缩」：
-# 把下面 disabled 改成 false，再把这一行换成只留便签（window.js 不加载）——或者直接整包停用。
+# （一个上下文只允许一个压缩实现）。回退办法见 README「停用与回退」：
+# 把下面 disabled 改成 false，再把这一行换成只留便签（name: 'dsh-handoff-note/note'，window.js 不加载）；
+# 或者直接整包停用。
 #
-# 便签的水位提醒设在 0.7：比换窗阈值 0.8 早一步，保证「先写便签、再换窗」。
+# 注意：profile 的 cordis.patch.yml 里写同 id 的 `- id: handoff-note` 会**整份替换**这一行的 config，
+# 要覆盖就得把全部键写全（见 README「配置」）；更省事的做法是直接改这个文件。
 - id: compaction-basic
   disabled: true
 - insert:
@@ -21,19 +18,23 @@
       config:
         # --- 便签 ---
         pressureThreshold: 0.7
-        # 便签上限：默认 3000 字；长任务下容易撞顶被拒，1M 窗口下放宽到 4500 字更够用（仍受「窗口 10%」截断）。
+        # 便签上限：代码默认 3000 字；长任务容易撞顶，1M 窗口下放宽到 4500（仍受「窗口 10%」截断）。
         maxNoteChars: 4500
+        # 轮次类提醒（没便签兜底 / 久未更新）只在上下文到 pressureThreshold 的 75% 以上才催。
+        remindTurnFloor: 0.75
+        # 后台自动房间（鱼缸房间 preset）完全不提醒。
+        remindSkipPresets:
+          - fishbowl-town
         # --- 换窗（接管压缩）---
-        # 满 80% 触发，最近 16% 原样保留（设计 §4 EoCC / §5.5）。
-        # 宿主 0.4.0-alpha.1 起 retainTail 默认 false（只在摘要里引用近期对话，不保留原始尾部）；
-        # 换窗要「保留尾部再换窗」必须显式 retainTail: true，否则 16% 设置会被忽略。
+        # 满 80% 触发，最近 16% 原样保留。
+        # DSH 0.4.0-alpha.1 起宿主 retainTail 默认 false；保留尾部必须显式 true。
         thresholdRatio: 0.8
         retainTail: true
         retainRatio: 0.16
-        # 重建段自己的预算（字符）；便签在系统提示里，不重复抄。
+        # 重建段预算（字符）；便签在系统提示里，不重复抄。
         maxChars: 2000
         noteInSystemPrompt: true
-        # 便签闸门（默认关；本 patch 开）：没便签先推迟压缩，推迟 3 次后强制放行；
-        # 水位 ≥95% 或读不到水位时不推迟（含 context-overflow 恢复）。
+        # 便签闸门：自动水位压缩时没便签先跳过（不抛错、不计宿主失败重试），最多跳过 3 次后照常压缩；
+        # 水位 ≥95% 或读不到水位时不跳过（含 context-overflow 恢复）。
         requireNote: true
         requireNoteMaxSkips: 3

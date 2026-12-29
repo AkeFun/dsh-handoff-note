@@ -33,8 +33,11 @@ import {
   reminderKind,
   renderActivity,
   renderNote,
+  redactSensitiveNote,
   sacReminderFor,
+  scanSensitive,
   scoreNote,
+  sensitiveWarning,
   shrinkWarning,
   validateWrite,
 } from './lib/handoff.js'
@@ -86,7 +89,8 @@ const TOOL_DESCRIPTION = [
   '所以更新时只写这一轮新增的东西就行。要清空旧条目才显式加 mode:"replace"。',
   '硬性要求：task_goal、immediate_next_step 必填；established_facts 至少一条（首次写入可以空，便签一旦存在就必须有，',
   '完整性按「合并后实际生效的便签」判，所以更新时只写新增的就行）；死路/剩余计划/已读指针/状态快照缺失不会拒绝，只提示完整性。',
-  '并集撞上限时会被要求先做一次「事实摘要」（同类合并、细节改成指针、作废死路改写不删），不要直接 mode:"replace" 清光。',
+  '并集撞上限时会先自动归档最旧的旧条目（旧内容仍在会话日志里，可回捞；这次新写的内容都保留），不用整篇重写；只有新写的内容本身就超限才会被拒。',
+  '不要把密码、令牌、密钥写进便签：便签会长期留在会话日志里、每次随请求发送，还可能被 export 分享；凭据写成指针（如「凭据见 xxx」）。',
   'state_snapshot 可以写字符串数组，也可以写 KV 对象（{pool_size: 50} 会展开成 pool_size=50）。',
   '任务或阶段做完了就加 goal_done:true，插件只提醒一次收尾（clear 或写新的阶段便签）。',
 ].join('')
@@ -207,10 +211,22 @@ export function apply(ctx, rawConfig = {}) {
     imports: 0,
     clears: 0,
     rejected: 0,
+    archived: 0,
     reminderResponded: 0,
     reminders: { goal: 0, urgent: 0, turn: 0, pressure: 0, stale: 0, sac: 0 },
     noteCharsRecent: [],
     scoreRecent: [],
+  }
+  // 按会话（agent.session）的遥测：只在内存里，进程重启归零；`status` 可以区分
+  // 「这个会话发生了什么」与「整个进程发生了什么」。WeakMap 不拦会话销毁。
+  const sessionTelemetry = new WeakMap()
+  const sessionT = (session) => {
+    let t = sessionTelemetry.get(session)
+    if (!t) {
+      t = { writes: 0, imports: 0, clears: 0, rejected: 0, reminders: 0, kinds: {} }
+      sessionTelemetry.set(session, t)
+    }
+    return t
   }
   // 已经挂上系统提示段的 agent；以及它们的清理函数（插件卸载时兜底释放）。
   const wired = new WeakSet()
@@ -233,9 +249,9 @@ export function apply(ctx, rawConfig = {}) {
     return effectiveMaxChars(config, pressure ? pressure.window : undefined)
   }
 
-  /** 统一读取入口（折叠只看事件，不传上限）。 */
+  /** 统一读取入口：带上当前有效上限，折叠时按与写入相同的规则自动归档旧条目。 */
   function readState(session, ignoreCallId = null) {
-    return store.read(session, ignoreCallId)
+    return store.read(session, ignoreCallId, currentLimit(session).maxChars)
   }
 
   /** 当前这一步所在轮次：优先取本次调用自己的 tool/call 事件（它已先落库）。 */
@@ -363,10 +379,11 @@ export function apply(ctx, rawConfig = {}) {
             : '连续未写：0 次。'
           const activityLine = describeActivity(activity)
           const telemetryLine = describeTelemetry(telemetry)
+          const sessionLine = describeSessionTelemetry(sessionTelemetry.get(session))
           if (!state.note) {
-            return `${body}\n\n${meter}\n${capLine}\n${cooldownLine}\n${telemetryLine}\n\n${activityLine}\n\n要开始记录就用 ${TOOL_NAME}（action: "write"）写一张；字段见工具描述。`
+            return `${body}\n\n${meter}\n${capLine}\n${cooldownLine}\n${sessionLine}\n${telemetryLine}\n\n${activityLine}\n\n要开始记录就用 ${TOOL_NAME}（action: "write"）写一张；字段见工具描述。`
           }
-          return `${body}\n\n${meter}\n${capLine}\n${cooldownLine}\n${telemetryLine}\n\n${activityLine}\n\n这张便签会在每次请求的系统提示里出现（归档指针指向本会话日志，压缩也能回捞）。`
+          return `${body}\n\n${meter}\n${capLine}\n${cooldownLine}\n${sessionLine}\n${telemetryLine}\n\n${activityLine}\n\n这张便签会在每次请求的系统提示里出现（归档指针指向本会话日志，压缩也能回捞）。`
             + `\n要换会话继续：action: "export" 拿便签 JSON，新会话 action: "import" 导进去；`
             + '默认写入即并集，要清空旧条目才加 mode:"replace"。'
         }
@@ -375,6 +392,7 @@ export function apply(ctx, rawConfig = {}) {
           const state = readState(session, exec && exec.callId)
           if (!state.note) return '当前没有便签，不用清空。'
           telemetry.clears += 1
+          sessionT(session).clears += 1
           goalPending.delete(session)
           reminderStreak.delete(session)
           return `已清空便签（清空前是 r${state.revision}）。之后不再注入便签段；归档指针指向本会话日志。`
@@ -383,10 +401,19 @@ export function apply(ctx, rawConfig = {}) {
           const state = readState(session)
           const payload = exportNote(state.note)
           if (!payload) return '当前还没有便签，没有可导出的内容。先写一张再导出。'
+          const scan = scanSensitive(payload)
+          const redacted = scan.count > 0 ? redactSensitiveNote(payload) : null
+          const exported = redacted ? redacted.note : payload
           return [
+            ...(scan.count > 0
+              ? [
+                sensitiveWarning(scan),
+                '导出时已把疑似敏感片段换成占位符（原文仍在会话日志里；不要把凭据复制到别的会话或聊天里）。',
+              ]
+              : []),
             '把下面这段 JSON 原样带到另一个会话，在那边调用 '
               + `${TOOL_NAME}（action: "import"，note 填这段 JSON），便签就继承过去了：`,
-            JSON.stringify(payload, null, 2),
+            JSON.stringify(exported, null, 2),
           ].join('\n\n')
         }
         if (action === 'import') {
@@ -395,9 +422,11 @@ export function apply(ctx, rawConfig = {}) {
           const { note, problems, warnings, chars, completeness } = validateWrite(parsed.source, config, limit)
           if (!note) {
             telemetry.rejected += 1
+            sessionT(session).rejected += 1
             throw new Error(`未导入（当前上限 ${limit.label}），先修好这份便签再试：\n- ${problems.join('\n- ')}`)
           }
           telemetry.imports += 1
+          sessionT(session).imports += 1
           const quality = noteQuality(note)
           return [
             `便签已从其他会话导入（${chars} 字，上限 ${limit.label}）。`,
@@ -431,6 +460,7 @@ export function apply(ctx, rawConfig = {}) {
             `折叠结果：${JSON.stringify({ note: Boolean(state.note), revision: state.revision, updatedTurn: state.updatedTurn, imported: state.imported })}`,
             `容量上限：${limit.label}（${limit.maxChars} 字）｜策略：${config.strategy}`,
             `遥测：${JSON.stringify(telemetry)}`,
+            `本会话遥测：${JSON.stringify(sessionTelemetry.get(session) || null)}`,
           ].join('\n')
         }
         if (action !== 'write') {
@@ -438,15 +468,18 @@ export function apply(ctx, rawConfig = {}) {
         }
         // 上一版（忽略正在执行的这次调用，否则会读到即将写入的自己）。
         const previous = readState(session, exec && exec.callId)
-        const { note, problems, warnings, chars, completeness, mode } = validateWrite(args, config, limit, { previous: previous.note })
+        const { note, problems, warnings, chars, completeness, mode, archived, archiveTotal } = validateWrite(args, config, limit, { previous: previous.note })
         if (!note) {
           telemetry.rejected += 1
+          sessionT(session).rejected += 1
           // 拒绝通道走 isError：折叠层只看「成功落库的调用」，所以「未保存」与折叠结果一致。
           throw new Error(
             `未保存（当前上限 ${limit.label}），先补齐再写：\n- ${problems.join('\n- ')}\n（先改好参数，再调用一次 ${TOOL_NAME}。）`,
           )
         }
         telemetry.writes += 1
+        sessionT(session).writes += 1
+        if (archiveTotal > 0) telemetry.archived += archiveTotal
         telemetry.noteCharsRecent.push(chars)
         if (telemetry.noteCharsRecent.length > 20) telemetry.noteCharsRecent.shift()
         const quality = noteQuality(note)
@@ -455,6 +488,10 @@ export function apply(ctx, rawConfig = {}) {
         if (note.goalDone) goalPending.add(session)
         const merged = mode !== 'replace' && Boolean(previous.note)
         const warning = mode === 'replace' ? shrinkWarning(previous.note, note) : ''
+        // 自动归档丢掉的旧条目仍在日志里：给出它们最后的落位置（上一版的写入点）。
+        const archiveHint = archived && archiveTotal > 0
+          ? `旧条目已自动归档，可从 ${archivePointer(sessionId, previous.updatedSeq)} 的回捞（会话日志里仍有全文）；当前便签 ${chars} 字，未超上限。`
+          : ''
         const goalHint = note.goalDone
           ? '已标记任务完成（goal_done: true）：如果是收尾，建议 action:"clear" 清掉便签；'
             + '如果只是阶段完成，下一阶段开始时写一张新的阶段便签。'
@@ -469,6 +506,7 @@ export function apply(ctx, rawConfig = {}) {
           completenessLine(completeness),
           qualityLine(quality),
           ...warnings.filter((line) => line !== completenessLine(completeness)),
+          archiveHint,
           warning,
           goalHint,
           '这张便签以后每次请求都会随系统提示出现；上下文被压缩或换窗后，从「下一步」接着做，'
@@ -566,6 +604,12 @@ export function apply(ctx, rawConfig = {}) {
           return injectSnapshot(body)
         }
 
+        // 后台/自动房间（如鱼缸房间 preset）默认不发提醒：它们轮次多、上下文小，
+        // 旧版每个 turn 都催一次，实测 728 个房间收到 812 次纯噪音提醒。
+        const header = session && session.header && typeof session.header === 'object' ? session.header : null
+        const preset = header && typeof header.agentPreset === 'string' ? header.agentPreset : ''
+        if (preset && config.remindSkipPresets.includes(preset)) return decision
+
         const ratio = readPressureRatio(ctx, session)
         const strategy = config.strategy
         // EoCC 需要水位；SAC 不看水位（每完成一步就提醒），所以水位不可用时也能走。
@@ -610,6 +654,11 @@ export function apply(ctx, rawConfig = {}) {
         pendingReminder.set(session, { turn, step })
         reminderStreak.set(session, unanswered + 1)
         if (kind && telemetry.reminders[kind] !== undefined) telemetry.reminders[kind] += 1
+        if (kind) {
+          const st = sessionT(session)
+          st.reminders += 1
+          st.kinds[kind] = (st.kinds[kind] || 0) + 1
+        }
         log.debug(`放入便签提醒（${kind}，策略 ${strategy}，连续未响应 ${unanswered} 次，会话 ${sessionId}）。`)
         return injectSnapshot(body)
       } catch (error) {
@@ -653,9 +702,20 @@ export function describeTelemetry(telemetry) {
   const scores = telemetry.scoreRecent || []
   const scoreAvg = scores.length ? (scores.reduce((sum, n) => sum + n, 0) / scores.length).toFixed(1) : '—'
   return `本次进程：写 ${telemetry.writes} 次 · 导入 ${telemetry.imports} 次 · 清空 ${telemetry.clears} 次`
-    + ` · 拒绝 ${telemetry.rejected} 次 · 提醒 ${total} 次${kinds ? `（${kinds}）` : ''}`
+    + ` · 拒绝 ${telemetry.rejected} 次 · 自动归档旧条目 ${telemetry.archived || 0} 条 · 提醒 ${total} 次${kinds ? `（${kinds}）` : ''}`
     + ` · 提醒响应：${total} 次提醒 / ${responded} 次随后写入（${rate}）；质量均值 ${scoreAvg}/5`
     + ` · 近期便签均值 ${avg} 字。`
+}
+
+/** status 里的「本会话」遥测行：区分当前会话与整个进程（WeakMap 里没有就是全 0）。 */
+export function describeSessionTelemetry(t) {
+  const counts = t || { writes: 0, imports: 0, clears: 0, rejected: 0, reminders: 0, kinds: {} }
+  const kinds = Object.entries(counts.kinds || {})
+    .filter(([, n]) => n > 0)
+    .map(([kind, n]) => `${kind}×${n}`)
+    .join('、')
+  return `本会话（本次进程，重启归零）：写 ${counts.writes} 次 · 导入 ${counts.imports} 次 · 清空 ${counts.clears} 次`
+    + ` · 拒绝 ${counts.rejected} 次 · 提醒 ${counts.reminders} 次${kinds ? `（${kinds}）` : ''}。`
 }
 
 /** 读上下文占用：返回 { ratio, window }；服务缺失或数据不完整时返回 null。 */

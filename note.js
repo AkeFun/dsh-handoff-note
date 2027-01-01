@@ -28,6 +28,7 @@ import {
   normalizeConfig,
   parseImportedNote,
   qualityLine,
+  readPressureFromMeter,
   reminderCooldown,
   reminderFor,
   reminderKind,
@@ -433,6 +434,20 @@ export function apply(ctx, rawConfig = {}) {
     }
   }
 
+  /**
+   * DSH 0.1.0–0.1.6 的 systemPrompt 不支持 `interpolate: false`：渲染时固定按 `{{变量}}` 插值，
+   * 文本里出现未知/畸形的 `{{` 会抛错。旧宿主上给渲染结果里的 `{{` 中间插一个零宽空格，
+   * 避免便签 / 分类库内容里的 `{{` 被当模板变量；0.1.7 起有 getSectionOrder，原样保留。
+   */
+  function promptTextFor(systemPrompt, render) {
+    try {
+      if (systemPrompt && typeof systemPrompt.getSectionOrder === 'function') return render
+      return () => String(render() || '').replace(/\{\{/g, '{\u200b{')
+    } catch {
+      return render
+    }
+  }
+
   /** 给一个 agent 挂上 per-agent 的系统提示段（作用域随 agent 销毁）。 */
   function wireAgent(agent) {
     if (!agent || wired.has(agent)) return
@@ -443,7 +458,7 @@ export function apply(ctx, rawConfig = {}) {
         name: SECTION_NAME,
         order: config.sectionOrder,
         interpolate: false,
-        text: () => renderSection(agent),
+        text: promptTextFor(systemPrompt, () => renderSection(agent)),
       })
       // 分类库摘要单独一段（order + 10）：便签不在的新会话也能继承往期的做过的 / 失败总结。
       const disposeLibrary = libraryStore && config.libraryDigestChars > 0
@@ -451,7 +466,7 @@ export function apply(ctx, rawConfig = {}) {
           name: 'handoff-library',
           order: config.sectionOrder + 10,
           interpolate: false,
-          text: () => renderLibrarySection(agent),
+          text: promptTextFor(systemPrompt, () => renderLibrarySection(agent)),
         })
         : null
       wired.add(agent)
@@ -1015,13 +1030,8 @@ export function describeSessionTelemetry(t) {
 /** 读上下文占用：返回 { ratio, window }；服务缺失或数据不完整时返回 null。 */
 function readPressure(ctx, session) {
   try {
-    const meter = ctx.tokenMeter
-    if (!meter || typeof meter.contextPressure !== 'function') return null
-    const pressure = meter.contextPressure(session)
-    const tokens = Number(pressure && pressure.pressureTokens)
-    const window = Number(pressure && pressure.contextWindow)
-    if (!Number.isFinite(tokens) || !Number.isFinite(window) || window <= 0) return null
-    return { ratio: Math.min(1, Math.max(0, tokens / window)), window }
+    const found = readPressureFromMeter(ctx.tokenMeter, session)
+    return found ? { ratio: found.ratio, window: found.window } : null
   } catch {
     return null
   }

@@ -281,9 +281,34 @@ DSH 不允许插件往会话里追加新类型的事件，所以插件不另存�
 
 ## 11. 兼容性与验证
 
-- **支持范围**：DSH `>=0.4.0-rc.1 <0.5.0-0`（实测 0.4.0-rc.1 与 0.4.0-rc.2）。0.1.8 起收紧了 `engines.dsh`：
-  换窗引擎依赖宿主内部路径与 `BasicCompactionEngine` 的 `compactIfNeeded` / `compactNow` / `summarize` 接口，
-  0.4 线以外不再放行；DSH 0.3.x 请用旧版 0.1.5。
+- **支持范围**：DSH `>=0.1.0-0 <0.5.0-0`（0.1.0-rc.2 起 ~ 0.4.0-rc.2 / 0.4.1-alpha.x；0.1.10 起一个版本同时适配）。
+  换窗引擎仍依赖宿主内部路径与 `BasicCompactionEngine` 的 `compactIfNeeded` / `compactNow` / `summarize` 接口；
+  这些接口在 0.1.0–0.4.0 的 `dsh-compaction-basic` 里都存在（已逐版本核对），差别在外围：
+  - **0.1.0–0.3.x 没有 `retainTail` 配置键**（旧引擎 `validateKeys` 会拒绝未知键，且始终保留尾部）。`window.js` 读了宿主
+    引擎源码/版本，旧版上不传 `retainTail`；旧版就按 `retainRatio`（本包 0.16）保留尾部。0.4.0 起才显式设 `retainTail: true`。
+  - **0.1.0–0.2.2 的 `tokenMeter` 没有 `contextPressure()`**（0.2.3 起才有）：`readPressureFromMeter` 改用
+    `measure(session).totalTokens` ÷ 最近 `request/context` 事件的 `contextWindow`（没有就读 `session.requestHeader().contextWindow`）；
+    都不行返回 null（不提醒、不跳过自动压缩，按接近上限处理）。
+  - **0.1.0–0.1.6 的 `systemPrompt` 不支持 `interpolate: false`**（固定按 `{{变量}}` 插值，未知/畸形引用会抛错）：
+    `note.js` 通过 `systemPrompt.getSectionOrder` 是否存在识别旧版，在旧版上把提示段文本里的 `{{` 中间插零宽空格；
+    0.1.7 起原样保留。
+  - 工具契约（`output.render(args, value)`）、`commands.register` 的 `{kind:'success'|'error', text}`、`agent/created` 的
+    `{agent}`、`agent/pre-step` 的 `{agent, turn, step, messages, signal}` + `next()` 决策、会话事件
+    （`session.events` / `snapshotEvents()`、`header.cwd`、`deriveMessages()`）在 0.1.0–0.4.0 上一致；0.4.0 的旧消息源
+    `kind` 只要求非空字符串（`handoff-note` 快照消息各版本均可写入）。
+  - **引擎位置**：桌面版仍走 `resources/app.asar|app/.../dsh/node_modules/...` 等固定布局；CLI / npm（pnpm）安装的宿主包
+    在 `.pnpm/.../node_modules/@deepseek-ai/` 下，`loadBasicEngine` 会从 `process.argv[1]`（及其 `realpath`）和当前目录用
+    `createRequire` 解析 `@deepseek-ai/dsh-compaction-basic`；版本从引擎包的 `package.json` 向上读（不依赖 resourcesPath）。
+- **已验**：
+  - 真实 DSH **0.1.0-rc.8 CLI**（临时 `DSH_HOME`）启动我们的 overlay：会话 `request/header` 里出现 `handoff_note` /
+    `handoff_library` / `handoff_window` 三个工具（28 个工具之一）；模型调用因临时环境没有凭据而停在 `MISSING_CREDENTIAL`
+    （说明插件已加载、请求头已装配）。注：0.1.0 CLI 自身的 `--patch` 文件监听需要 HMR 服务，实测时在临时安装里绕过了它自己的 watcher。
+  - 宿主包直测：**0.1.0-rc.8、0.1.7-rc.2、0.2.1-rc.5、0.2.3-alpha.4、0.3.0-rc.5**（引擎加载、构造自动丢弃 `retainTail`、
+    `summarize()` 返回 `provider=handoff-window` / `model=note-assembly`、`handoff_window status` 显示正确宿主版本与「旧版始终保留尾部」）；
+    另逐项核对了 0.1.6-alpha.2 / 0.4.0-alpha.1 / 0.4.1-alpha.2 的 `dsh-compaction-basic` 接口（三个核心方法齐全；`retainTail` 仅 0.4+ 有）。
+    **0.1.0 旧接口模拟**（旧 systemPrompt 无 `getSectionOrder` + 旧 tokenMeter 仅 `measure()`）：提示段 `{{` 安全转义、
+    水位 80% 读取、提醒触发、三工具与 `/handoff` 命令注册。
+  - **0.4.0-rc.2**：日常实测 + 真实自动换窗；本次改动后重新加载回归（见下）。
 - **0.4.0-alpha.1 起宿主的变化**：触发阈值不再扣请求输出上限（默认 `thresholdRatio` 0.9、`headroomTokens` 32768）；
   `retainTail` 默认改为 `false`（默认只在检查点里引用近期对话）。本包 patch 显式设 `retainTail: true`、`thresholdRatio: 0.8`、
   `retainRatio: 0.16`，所以 1M 窗口下仍是 80% 触发、保留最近 16% 原文。
@@ -295,7 +320,7 @@ DSH 不允许插件往会话里追加新类型的事件，所以插件不另存�
 - **多 preset**：5 个内置 preset 的压缩组结构相同（同一 `compaction-basic` 行被本包 patch 停用，回落到本引擎）；
   `chat` / `minimal` / `ptc` 未实测。若某个 preset 换了压缩后端行 id，换窗不会接管——升级后看 `handoff_window status`
   与 `compaction/summary.provider`。
-- **自检**：`node test/_selftest_handoff.mjs`（275 项：纯函数 + 闸门流程/裁剪顺序/自动归档/敏感信息/提醒地板/分类库与任务卡）。
+- **自检**：`node test/_selftest_handoff.mjs`（279 项：纯函数 + 闸门流程/裁剪顺序/自动归档/敏感信息/提醒地板/分类库与任务卡/新旧水位读取）。
 - **旧会话**：早期版本写入的便签没有 `mode` 字段，按现在的合并规则会参与并集；想清掉误留条目，写一次 `mode:"replace"` 即可。
   早期版本里因超容量被拒（但当时返回成功文本）的写入，现在会作为已落库事件参与折叠；再写一次即恢复。
 
@@ -310,12 +335,13 @@ DSH 不允许插件往会话里追加新类型的事件，所以插件不另存�
   进程重启归零，不落盘、不追加事件；`status` 会分别打印「本会话（本次进程）」与「整个进程」两行。
 - 敏感信息只做模式扫描（密码/令牌/API Key/私钥），不保证覆盖所有凭据形式；写入时强提示、`export` 时隐去疑似片段，
   但**不阻止保存**——是否写入由模型/用户决定，文档与工具说明都明确要求用指针代替凭据。
-- 换窗依赖宿主内部实现（按 `resources/app.asar/...` 路径找 `dsh-compaction-basic`，并停用宿主 `compaction-basic`）；
+- 换窗依赖宿主内部实现（桌面版按 `resources/...`、CLI 按 `.pnpm` 真实路径找 `dsh-compaction-basic`，并停用宿主 `compaction-basic`）；
   找不到引擎或接口变了，这一行插件加载失败、而宿主压缩已被 patch 停用 → 该 profile 没有压缩。
-  缓解：`engines.dsh` 收紧到 0.4 线；加载时校验 `BasicCompactionEngine` 具备三个核心方法；`handoff_window status`
-  打印宿主版本与引擎来源；升级 DSH 后先跑一次自检。
+  缓解：`engines.dsh` 覆盖 0.1.0–0.4.x 并只加载具备三个核心方法的引擎；`handoff_window status` 打印宿主版本与引擎来源；
+  升级 DSH 后先跑一次自检。
 - `tokenMeter` 是硬依赖（Cordis 的 `inject` 没有 optional 形式）：缺失时插件不加载，而不是静默降级；
-  `status` 里的「上下文占用」因此总能给出数值或明确的「未知」。
+  `status` 里的「上下文占用」因此总能给出数值或明确的「未知」。0.1.0–0.2.2 的旧 `tokenMeter` 没有 `contextPressure()`，
+  走 `measure()` + `request/context` 的 `contextWindow` 回退；没有请求上下文时显示「未知」。
 
 ## 13. 分类库与任务归类卡（跨会话继承）
 

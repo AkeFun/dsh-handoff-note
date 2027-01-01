@@ -6,9 +6,9 @@
 上下文被压缩（换窗）时，用这张便签拼出新的上下文，而不是让模型再写一份摘要。
 换窗不调用模型，换掉的历史也仍能按归档指针回查。
 
-当前版本 **0.1.9** · 支持 DSH **0.4.0-rc.1 ~ 0.4.0-rc.2**（`engines.dsh: ">=0.4.0-rc.1 <0.5.0-0"`）· MIT 协议
+当前版本 **0.1.10** · 支持 DSH **0.1.0（0.1.0-rc.2 起）~ 0.4.0-rc.2**（`engines.dsh: ">=0.1.0-0 <0.5.0-0"`）· MIT 协议
 
-> DSH 0.3.x 请用旧版 0.1.5。0.1.8 起只支持 0.4 线（换窗引擎与宿主内部接口耦合，未验证的版本不让它加载）。
+> 0.1.10 起一个版本同时适配 DSH 0.1.0–0.4.0：旧版宿主没有 `/retainTail` 开关、0.1.0–0.2.2 没有 `contextPressure()`、0.1.0–0.1.6 的提示段不支持 `interpolate:false`，插件会自动按宿主实际接口走（细节见「兼容性」）。
 
 ## 它做了什么
 
@@ -20,13 +20,13 @@
 
 ## 安装
 
-需要 DSH 0.4.0-rc.1 或更高（0.5.0 之前；0.3.x 请用 0.1.5）。一行装，不用账号：
+需要 DSH 0.1.0-rc.2 ~ 0.4.0-rc.2（0.5.0 之前）。一行装，不用账号：
 
 ```sh
-plugin_manager action=install_bundle target=https://github.com/AkeFun/dsh-handoff-note/releases/download/v0.1.9/dsh-handoff-note-0.1.9.tgz
+plugin_manager action=install_bundle target=https://github.com/AkeFun/dsh-handoff-note/releases/download/v0.1.10/dsh-handoff-note-0.1.10.tgz
 ```
 
-也可以下载 release 里的 `dsh-handoff-note-0.1.9.zip`，解压后把目录路径传给 `install_bundle`。
+也可以下载 release 里的 `dsh-handoff-note-0.1.10.zip`，解压后把目录路径传给 `install_bundle`。
 
 装好后插件页里是「便签纸」一个插件、一个开关。再确认一下：
 
@@ -128,11 +128,18 @@ handoff_library action:"stats"    # 分类库：条数/项目分布/库文件位
 
 ## 兼容性
 
-- DSH 0.4.0-rc.1 ~ 0.4.0-rc.2（`engines.dsh: ">=0.4.0-rc.1 <0.5.0-0"`；DSH 0.3.x 请用 0.1.5）。
+- DSH 0.1.0（0.1.0-rc.2 起）~ 0.4.0-rc.2（`engines.dsh: ">=0.1.0-0 <0.5.0-0"`；DSH 0.5.0 之前，含 0.4.1-alpha.x）。
+- 旧版宿主上的差异（插件自动处理，不用改配置）：
+  - **DSH 0.1.0–0.3.x**：宿主的 `BasicCompactionEngine` 没有 `retainTail` 开关（始终保留尾部，`retainRatio` 生效）；插件检测到后不会把 `retainTail` 传给旧版（旧版会拒绝不认识的配置键），换窗照常保留尾部。0.4.0 起才需要显式 `retainTail: true`（本包已设）。
+  - **DSH 0.1.0–0.2.2**：旧 `tokenMeter` 没有 `contextPressure()`；水位改用 `measure(session).totalTokens` ÷ 最近 `request/context` 的 `contextWindow`（没有该事件时读请求头的 `contextWindow`）。都读不到时按「水位未知」处理：不提醒，也不跳过自动压缩。
+  - **DSH 0.1.0–0.1.6**：旧 `systemPrompt` 不支持 `interpolate:false`，提示段里的 `{{` 会被当模板变量；插件在这些版本上给 `{{` 中间插零宽空格（显示不变），避免便签/分类库内容里有 `{{` 时渲染报错。
+  - 工具（`handoff_note` / `handoff_library` / `handoff_window`）、`/handoff` 命令、`agent/created` 与 `agent/pre-step` 事件、会话事件结构在 0.1.0–0.4.0 上一致。
+- 引擎位置：桌面版按 `resources/.../app.asar|app/.../dsh/node_modules/@deepseek-ai/dsh-compaction-basic` 找；CLI / npm 安装（pnpm）按入口脚本的真实路径在 `.pnpm` 的宿主 `node_modules` 里解析；都失败才退回裸包名 import。
+- 实测范围：真实 DSH 0.1.0-rc.8 CLI 启动（临时 `DSH_HOME`）并确认 `handoff_note` / `handoff_window` / `handoff_library` 三个工具进入请求头；**0.1.0-rc.8、0.1.7-rc.2、0.2.1-rc.5、0.2.3-alpha.4、0.3.0-rc.5** 宿主包上加载引擎、构造（自动丢弃 `retainTail`）、`summarize()` 与 `handoff_window status`（版本号均正确识别）；0.1.6-alpha.2 / 0.4.0-alpha.1 / 0.4.1-alpha.2 的宿主引擎接口做了逐项核对（`compactIfNeeded` / `compactNow` / `summarize` 齐全，`retainTail` 仅 0.4+ 有）；0.4.0-rc.2 上完整实测（工具、提示段、分类库、任务卡、自动换窗）。
 - 换窗在 0.3.0-rc.5（旧版 0.1.6/0.1.7）上端到端实测过；**0.4.0-rc.2 下首次真实自动换窗已观测**（session `45d526dd`，12-31）：`compaction/summary` 带 `provider=handoff-window`、`model=note-assembly`、无 `llmStreamCall`/`rawOutput`/`usage`，重建段 477 字，尾部原始消息保留。记录里没有 `llm` 这个字段。
-- **注意**：换窗引擎按宿主内部路径加载 `dsh-compaction-basic`，并停用宿主自己的 `compaction-basic` 行。如果 DSH 改了包布局/接口，这一行插件会加载失败，而宿主压缩已被 patch 停用 → 该 profile 会没有压缩。`engines.dsh` 已收紧到验证过的 0.4 线；升级 DSH 后请先跑 `handoff_window action:"status"`，看「引擎自检」「宿主 DSH 版本」「引擎来源」三行。
+- **注意**：换窗引擎按宿主内部路径加载 `dsh-compaction-basic`，并停用宿主自己的 `compaction-basic` 行。如果 DSH 改了包布局/接口，这一行插件会加载失败，而宿主压缩已被 patch 停用 → 该 profile 会没有压缩。`engines.dsh` 覆盖 0.1.0–0.4.x 线；升级 DSH 后请先跑 `handoff_window action:"status"`，看「引擎自检」「宿主 DSH 版本」「引擎来源」三行。
 - 若某个 preset 换了压缩后端行 id，换窗不会接管；升级后看 `handoff_window status` 与 `compaction/summary.provider`。
-- 自检：`node test/_selftest_handoff.mjs`（275 项，含闸门流程、裁剪顺序、自动归档、敏感信息、提醒地板、分类库与任务卡）。
+- 自检：`node test/_selftest_handoff.mjs`（279 项，含闸门流程、裁剪顺序、自动归档、敏感信息、提醒地板、分类库与任务卡、新旧水位读取）。
 
 ## 目录
 
@@ -144,7 +151,7 @@ lib/handoff.js      # 便签的纯函数：字段、折叠、校验、评分、�
 lib/window.js       # 换窗的纯函数：重建清单装配、便签闸门
 lib/library.js      # 分类库：条目/任务卡、路径抽取、标题索引摘要、去重/搜索/库文件存取
 tools/backfill-library.mjs   # 回填历史会话的做过的/失败总结与任务卡进分类库
-test/_selftest_handoff.mjs   # 自检（275 项）
+test/_selftest_handoff.mjs   # 自检（279 项）
 cordis.patch.yml    # 停用宿主 compaction-basic + 插入本插件
 docs/DETAIL.md      # 设计说明（行为、配置、边界）
 locale/ icon.svg    # 插件页标题/描述与图标

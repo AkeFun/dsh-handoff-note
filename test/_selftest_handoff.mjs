@@ -21,6 +21,7 @@ import {
   normalizeWrite,
   parseImportedNote,
   qualityLine,
+  readPressureFromMeter,
   redactSensitiveNote,
   reminderCooldown,
   reminderFor,
@@ -1169,6 +1170,34 @@ check('updatedTurn 记录所在轮次', foldNote([{ seq: 40, type: 'tool/call', 
     return before === '' && after.includes('往期任务小便签') && after.includes('新任务摘要标题') && after.includes('lib/x.js')
       && closed && closed.status === 'closed' && task && task.status === 'closed' && task.closedAt === 200 && statsAfter.tasks === 1
   })())
+
+  // --- 跨 DSH 版本兼容：上下文水位读取（0.2.3+ 用 contextPressure；0.1.0–0.2.2 只有 measure）---
+  const modernSession = { id: 's-modern' }
+  const modern = readPressureFromMeter(
+    { contextPressure: () => ({ pressureTokens: 800, contextWindow: 1000 }), measure: () => { throw new Error('should not use measure') } },
+    modernSession,
+  )
+  check('兼容：0.2.3+ 用 tokenMeter.contextPressure 读水位',
+    modern && Math.abs(modern.ratio - 0.8) < 1e-9 && modern.window === 1000 && modern.source === 'contextPressure', JSON.stringify(modern))
+  const oldSession = {
+    id: 's-old',
+    events: [
+      { seq: 0, type: 'turn/start', data: {} },
+      { seq: 1, type: 'request/context', data: { contextWindow: 1000 } },
+      { seq: 2, type: 'user/message', data: {} },
+    ],
+  }
+  const oldMeter = { measure: (session) => ({ totalTokens: session.id === 's-old' ? 800 : 500, surfaceTokens: 700 }) }
+  const legacy = readPressureFromMeter(oldMeter, oldSession)
+  check('兼容：0.1.0–0.2.2 用 measure() + 最近 request/context 的 contextWindow 读水位',
+    legacy && Math.abs(legacy.ratio - 0.8) < 1e-9 && legacy.window === 1000 && legacy.source === 'measure', JSON.stringify(legacy))
+  const headerOnly = readPressureFromMeter(oldMeter, { id: 's-header', events: [], requestHeader: () => ({ contextWindow: 2000 }) })
+  check('兼容：旧宿主没有 request/context 事件时读请求头的 contextWindow',
+    headerOnly && Math.abs(headerOnly.ratio - 0.25) < 1e-9 && headerOnly.window === 2000, JSON.stringify(headerOnly))
+  check('兼容：旧宿主读不到 contextWindow 时返回 null（调用方按水位未知处理）',
+    readPressureFromMeter(oldMeter, { id: 's-nowin', events: [] }) === null
+      && readPressureFromMeter({}, { events: [] }) === null
+      && readPressureFromMeter({ measure: () => { throw new Error('boom') } }, oldSession) === null)
 }
 
 console.log(failures === 0 ? '\nALL PASS' : `\n${failures} FAILURE(S)`)

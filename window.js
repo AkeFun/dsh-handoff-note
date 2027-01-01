@@ -9,11 +9,11 @@
 // 随 dsh 安装的包不在 profile 的 node_modules 里（实测 ERR_MODULE_NOT_FOUND），
 // 但它们在 app.asar 里，可以通过 file URL 动态 import 到。这里按几种安装布局找，
 // 找不到就抛错让这一行不激活（绝不静默降级成「没有压缩」）。
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, readFileSync, realpathSync } from 'node:fs'
 import { createRequire } from 'node:module'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { archivePointer, eventsOf, foldNote } from './lib/handoff.js'
+import { archivePointer, eventsOf, foldNote, readPressureFromMeter } from './lib/handoff.js'
 import {
   assembleRebuild,
   decideNoteGate,
@@ -45,6 +45,33 @@ function probeDshVersion(resources) {
   return ''
 }
 
+/** 从已加载引擎文件往上找 package.json，读出它所在包的版本（CLI 安装时没有 resourcesPath 也能拿到）。 */
+function packageVersionOf(file) {
+  let dir = dirname(file)
+  for (let depth = 0; depth < 6; depth += 1) {
+    try {
+      const pkg = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'))
+      if (pkg && typeof pkg.version === 'string' && pkg.name) return pkg.version
+    } catch {
+      // 继续往上找。
+    }
+    const parent = dirname(dir)
+    if (parent === dir) break
+    dir = parent
+  }
+  return ''
+}
+
+/** 宿主压缩引擎是否支持 `retainTail` 配置键（DSH 0.4.0-alpha.1 起才有；旧版传了会被 validateKeys 拒绝）。 */
+function hostSupportsRetainTail(file, version) {
+  try {
+    if (file && existsSync(file) && /\bretainTail\b/.test(readFileSync(file, 'utf8'))) return true
+  } catch {
+    // 读不到源码就看版本。
+  }
+  return typeof version === 'string' && /^0\.4\./.test(version)
+}
+
 async function loadBasicEngine() {
   const tried = []
   const resources = typeof process.resourcesPath === 'string' ? process.resourcesPath : ''
@@ -54,6 +81,33 @@ async function loadBasicEngine() {
     // 让 Node 从宿主 dsh 包的位置按包名解析一次（打包布局变了也能找到）。
     try {
       const req = createRequire(join(resources, 'app.asar', 'dsh', 'node_modules', '@deepseek-ai', 'dsh', 'package.json'))
+      candidates.push(req.resolve('@deepseek-ai/dsh-compaction-basic'))
+    } catch {
+      // 解析不到就继续用固定布局试。
+    }
+  }
+  // CLI / npm 安装（含 DSH 0.1.0–0.3.x）：宿主依赖装在 dsh 安装目录的 node_modules 里，
+  // 不在 profile 的 node_modules 下；从 dsh 入口脚本（process.argv[1]）和当前目录解析一次。
+  const anchors = []
+  try {
+    if (typeof process.argv[1] === 'string' && process.argv[1]) {
+      anchors.push(process.argv[1])
+      // pnpm 安装的 CLI：入口是软链/硬链，真实路径在 .pnpm/<pkg>/node_modules 下，
+      // 从那里才解析得到同层的 @deepseek-ai/dsh-compaction-basic（0.1.0–0.3.x 的 CLI 布局）。
+      try {
+        const real = realpathSync(process.argv[1])
+        if (real && real !== process.argv[1]) anchors.push(real)
+      } catch {
+        // 拿不到真实路径就只用原路径。
+      }
+    }
+    anchors.push(join(process.cwd(), 'package.json'))
+  } catch {
+    // 拿不到 argv / cwd 就跳过。
+  }
+  for (const anchor of anchors) {
+    try {
+      const req = createRequire(anchor)
       candidates.push(req.resolve('@deepseek-ai/dsh-compaction-basic'))
     } catch {
       // 解析不到就继续用固定布局试。
@@ -76,7 +130,13 @@ async function loadBasicEngine() {
       ) {
         throw new Error('BasicCompactionEngine 接口与预期不符（缺 compactIfNeeded / compactNow / summarize）')
       }
-      return { BasicCompactionEngine: Engine, hostPath: path, dshVersion: probeDshVersion(resources) }
+      const version = packageVersionOf(path) || probeDshVersion(resources)
+      return {
+        BasicCompactionEngine: Engine,
+        hostPath: path,
+        dshVersion: version,
+        supportsRetainTail: hostSupportsRetainTail(path, version),
+      }
     } catch (error) {
       tried.push(`failed ${path}: ${error && error.message ? error.message : error}`)
     }
@@ -85,7 +145,13 @@ async function loadBasicEngine() {
   try {
     const module = await import('@deepseek-ai/dsh-compaction-basic')
     if (module && typeof module.BasicCompactionEngine === 'function') {
-      return { BasicCompactionEngine: module.BasicCompactionEngine, hostPath: '(bare)', dshVersion: probeDshVersion(resources) }
+      const version = probeDshVersion(resources)
+      return {
+        BasicCompactionEngine: module.BasicCompactionEngine,
+        hostPath: '(bare)',
+        dshVersion: version,
+        supportsRetainTail: hostSupportsRetainTail('', version),
+      }
     }
     tried.push('bare: 模块里没有 BasicCompactionEngine')
   } catch (error) {
@@ -140,6 +206,9 @@ function splitConfig(raw) {
   const own = {}
   for (const [key, value] of Object.entries(source)) {
     if (OWN_KEYS.has(key)) own[key] = value
+    // retainTail 是 DSH 0.4 才有的宿主键；旧版引擎会 validateKeys 拒绝未知键，
+    // 而旧版本就始终保留尾部，所以这里直接丢掉，其余宿主键照传。
+    else if (key === 'retainTail' && !engineHost.supportsRetainTail) continue
     else base[key] = value
   }
   return { base, own }
@@ -163,16 +232,11 @@ function normalizeWindowConfig(raw) {
   }
 }
 
-/** 读上下文占用比例（tokenMeter 的 context-pressure 投影）；服务缺失或数据不全返回 null。 */
+/** 读上下文占用比例（新旧 tokenMeter 都支持，见 readPressureFromMeter）；服务缺失或数据不全返回 null。 */
 function readPressureRatio(ctx, session) {
   try {
-    const meter = ctx && ctx.tokenMeter
-    if (!meter || typeof meter.contextPressure !== 'function') return null
-    const pressure = meter.contextPressure(session)
-    const tokens = Number(pressure && pressure.pressureTokens)
-    const window = Number(pressure && pressure.contextWindow)
-    if (!Number.isFinite(tokens) || !Number.isFinite(window) || window <= 0) return null
-    return Math.min(1, Math.max(0, tokens / window))
+    const found = readPressureFromMeter(ctx && ctx.tokenMeter, session)
+    return found ? found.ratio : null
   } catch {
     return null
   }
@@ -364,7 +428,8 @@ export class HandoffWindowEngine extends BasicCompactionEngine {
           if (!session) return '没有可用会话，无法预览换窗。'
           if (action === 'status') {
             const threshold = Math.round(Number(engine.config.thresholdRatio) * 100)
-            const tailOn = engine.config.retainTail === true
+            const legacyTail = engineHost.supportsRetainTail !== true
+            const tailOn = legacyTail || engine.config.retainTail === true
             const retention = engine.config.retainTokens !== undefined
               ? `${engine.config.retainTokens} token`
               : `${Math.round(Number(engine.config.retainRatio) * 100)}%`
@@ -372,7 +437,7 @@ export class HandoffWindowEngine extends BasicCompactionEngine {
               '换窗策略（handoff-window）',
               `- 触发：上下文到 ${threshold}% 时压缩并换窗（auto=${engine.config.auto === true ? 'on' : 'off'}）`,
               tailOn
-                ? `- 保留尾部：最近 ${retention} 原样保留，其余换成重建清单`
+                ? `- 保留尾部：最近 ${retention} 原样保留，其余换成重建清单${legacyTail ? '（宿主 DSH 0.4 之前没有 retainTail 开关，始终保留尾部；本插件的 retainTail 配置在旧版会被忽略）' : ''}`
                 : '- 保留尾部：关（retainTail=false：压缩后只剩重建段，没有原始尾部）',
               `- 重建段预算：${engine.windowConfig.maxChars} 字；便签在系统提示里=${engine.windowConfig.noteInSystemPrompt ? '是（不重复抄）' : '否'}`,
               '- 摘要来源：便签装配，不调用模型（provider=handoff-window）',

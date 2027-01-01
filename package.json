@@ -1,6 +1,6 @@
 {
   "name": "dsh-handoff-note",
-  "version": "0.1.8",
+  "version": "0.1.9",
   "private": true,
   "description": "便签纸：DeepSeek Harness 长任务记忆插件——把任务状态写成结构化便签，随每次请求带上；上下文满时按便签重建窗口，不调用模型。",
   "type": "module",
@@ -25,7 +25,8 @@
     "icon.svg",
     "cordis.patch.yml",
     "README.md",
-    "note.js"
+    "note.js",
+    "tools"
   ],
   "icon": "./icon.svg",
   "dsh": {

@@ -105,6 +105,8 @@ const OWN_KEYS = new Set([
   'enabled', 'pressureThreshold', 'maxNoteChars', 'maxNoteRatio', 'strategy', 'allowEmptyFirstFacts',
   'remindAfterTurns', 'remindCooldownTurns', 'remindTurnFloor', 'remindSkipPresets',
   'activityTurns', 'activityMaxChars', 'sectionOrder',
+  // 分类库（跨会话：做过的 / 失败总结）
+  'libraryEnabled', 'libraryFile', 'libraryDigestChars', 'libraryDigestOnlyWithoutNote', 'libraryMaxEntries', 'librarySkipPresets',
 ])
 
 const DEFAULT_WINDOW_CONFIG = Object.freeze({

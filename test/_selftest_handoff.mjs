@@ -1,5 +1,8 @@
 // 便签纸纯函数自检：在插件目录里跑 `node test/_selftest_handoff.mjs`
 // （没装 node 时用 DSH 自带 Electron：$env:ELECTRON_RUN_AS_NODE=1; & "DeepSeek Harness.exe" test/_selftest_handoff.mjs）
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import {
   archivePointer,
   autoArchiveNote,
@@ -31,6 +34,31 @@ import {
   shrinkWarning,
   validateWrite,
 } from '../lib/handoff.js'
+import {
+  buildDigest,
+  buildTaskDigest,
+  createLibraryStore,
+  defaultLibraryFile,
+  emptyLibrary,
+  entriesFromNote,
+  extractPaths,
+  filesFromNote,
+  findTask,
+  formatTaskLine,
+  libraryStats,
+  listEntries,
+  listTasks,
+  loadLibrary,
+  projectOfCwd,
+  saveLibrary,
+  searchEntries,
+  statsLine as libraryStatsLine,
+  taskEntries,
+  titleOfNote,
+  upsertEntries,
+  upsertTask,
+  upsertTaskFromNote,
+} from '../lib/library.js'
 import { assembleRebuild, decideNoteGate, DEFAULT_REQUIRE_NOTE_MAX_SKIPS, firstUserText, lastAssistantText } from '../lib/window.js'
 import { HandoffWindowEngine } from '../window.js'
 import { describeTelemetry } from '../index.js'
@@ -900,6 +928,246 @@ check('updatedTurn 记录所在轮次', foldNote([{ seq: 40, type: 'tool/call', 
     const next = { taskGoal: 'g', immediateNextStep: 'n', constraints: [], facts: ['old-1-' + 'x'.repeat(200), 'old-2-' + 'x'.repeat(200), fresh], changes: [], deadEnds: [], nextPlan: [], readPointers: [], stateSnapshot: [] }
     const out = autoArchiveNote({ next, givenFields: new Set(), provided: { facts: [fresh] }, cap: 400 })
     return out.note.facts.includes(fresh) && !out.note.facts.includes('old-1-' + 'x'.repeat(200)) && out.note.facts.length >= 1 && out.total >= 1 && out.chars <= 400
+  })())
+}
+
+// --- 0.1.9：分类库（跨会话继承：做过的 / 失败总结）---------------------------
+{
+  const entry = (kind, text, extra = {}) => ({
+    kind,
+    text,
+    project: 'default-workspace',
+    projectPath: 'C:\\Users\\Administrator\\Documents\\deepseek-harness\\default-workspace',
+    sessionId: 'session-a',
+    seq: 10,
+    noteId: '',
+    at: 1000,
+    ...extra,
+  })
+  const lib = emptyLibrary()
+  const r1 = upsertEntries(lib, [
+    entry('done', '0.1.8 修复：闸门改 compactIfNeeded 跳过', { status: 'verified', sessionId: 'session-a', seq: 10, at: 1000 }),
+    entry('fail', '不要在 summarize() 抛错做闸门（maxPressureFailures=3 会先停自动压缩）', { sessionId: 'session-a', seq: 10, at: 1000 }),
+  ], { maxEntries: 400, at: 1000 })
+  check('分类库：采集条目（做过的 + 失败总结）', r1.added === 2 && lib.entries.length === 2)
+  const r2 = upsertEntries(lib, [entry('done', '0.1.8 修复：闸门改 compactIfNeeded 跳过', { status: 'verified', sessionId: 'session-b', seq: 20, at: 2000 })], { maxEntries: 400, at: 2000 })
+  const same = lib.entries.find((e) => e.kind === 'done')
+  check('分类库：跨会话同一条目合并去重（不重复，seen 累加）',
+    r2.added === 0 && r2.updated === 1 && same.seen === 2 && same.sessionId === 'session-b' && same.seq === 20, JSON.stringify(same))
+  upsertEntries(lib, [entry('done', 'yixi 语音池修复', { status: 'verified', project: 'yixi', projectPath: 'C:\\yixi', sessionId: 'session-y', seq: 5, at: 1500 })], { maxEntries: 400, at: 1500 })
+  const stats = libraryStats(lib)
+  check('分类库：按项目分类统计',
+    stats.total === 3 && stats.kinds.done === 2 && stats.kinds.fail === 1
+      && stats.projects['default-workspace'].total === 2 && stats.projects.yixi.total === 1, JSON.stringify(stats))
+  check('分类库：statsLine 含三态与项目',
+    libraryStatsLine(stats).includes('做过的 2 条') && libraryStatsLine(stats).includes('失败总结 1 条') && libraryStatsLine(stats).includes('default-workspace 2'))
+
+  const hits = searchEntries(lib, { query: '闸门 抛错', limit: 5 })
+  check('分类库：搜索命中做过的 + 失败总结（中文部分匹配）',
+    hits.length === 2 && hits.some((h) => h.kind === 'fail') && hits.some((h) => h.kind === 'done'), JSON.stringify(hits.map((h) => h.kind)))
+  check('分类库：搜索按 kind 过滤',
+    searchEntries(lib, { query: '闸门', kind: 'fail' }).length === 1 && searchEntries(lib, { query: '闸门', kind: 'done' }).length === 1)
+  check('分类库：搜索按 project 过滤（不串项目）',
+    searchEntries(lib, { query: '语音池', project: 'yixi' }).length === 1 && searchEntries(lib, { query: '语音池', project: 'default-workspace' }).length === 0)
+  check('分类库：list 最近的在前', listEntries(lib, { limit: 1 })[0].sessionId === 'session-b')
+
+  const digest = buildDigest(lib, { project: 'default-workspace', maxChars: 1200 })
+  check('分类库摘要：带标题与项目', digest.startsWith('## 便签纸 · 分类库') && digest.includes('项目：default-workspace') && digest.includes('handoff_library'))
+  check('分类库摘要：含做过的与失败总结且在预算内',
+    digest.includes('做过的') && digest.includes('失败总结') && digest.includes('闸门') && digest.length <= 1200, `len=${digest.length}`)
+  check('分类库摘要：排除当前会话（只继承往期）',
+    !buildDigest(lib, { project: 'default-workspace', excludeSession: 'session-b' }).includes('0.1.8 修复'),
+    buildDigest(lib, { project: 'default-workspace', excludeSession: 'session-b' }))
+  check('分类库摘要：其它项目不串、空项目不注入', !digest.includes('语音池') && buildDigest(lib, { project: 'nope' }) === '')
+
+  const many = emptyLibrary()
+  upsertEntries(many, Array.from({ length: 20 }, (_, i) => entry('done', `做过的第${i}条：` + '很长的说明'.repeat(20), { status: 'verified', seq: i + 1, at: 1000 + i })), { maxEntries: 400, at: 1500 + 20 })
+  const tinyDigest = buildDigest(many, { project: 'default-workspace', maxChars: 500 })
+  check('分类库摘要：预算 500 不超 500 并注明还有更多',
+    tinyDigest.length <= 500 && (tinyDigest.includes('另有') || tinyDigest.includes('截断')), `len=${tinyDigest.length}`)
+
+  const cap = emptyLibrary()
+  upsertEntries(cap, Array.from({ length: 6 }, (_, i) => entry('done', `cap-${i}-` + 'x'.repeat(20), { status: 'unverified', seq: i, at: 1000 + i })), { maxEntries: 3, at: 3000 })
+  check('分类库：超过 maxEntries 保留最近的条目',
+    cap.entries.length === 3 && cap.entries.every((e) => ['cap-3', 'cap-4', 'cap-5'].some((p) => e.text.startsWith(p))),
+    JSON.stringify(cap.entries.map((e) => e.text.slice(0, 5))))
+
+  const fromNote = entriesFromNote(
+    { changes: [{ what: '改了 A 文件', status: 'verified' }, { what: '改了 B 文件', status: 'failed' }], deadEnds: ['试过 X 不行，因为 Y'] },
+    { project: 'default-workspace', sessionId: 's', seq: 9, at: 123 },
+  )
+  check('分类库：entriesFromNote 把 changes 映成做过的（含失败态）、dead_ends 映成失败总结',
+    fromNote.length === 3 && fromNote[0].kind === 'done' && fromNote[1].status === 'failed' && fromNote[2].kind === 'fail')
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hn-lib-'))
+  const file = path.join(tmpDir, 'library.json')
+  const store = createLibraryStore({ filePath: file, maxEntries: 50 })
+  const rec = store.record(
+    { changes: [{ what: '持久化一条做过的记录', status: 'verified' }], deadEnds: ['持久化一条失败总结'] },
+    { project: 'default-workspace', projectPath: 'C:\\x\\default-workspace', sessionId: 'session-a', seq: 7, at: 5000 },
+  )
+  check('分类库：store.record 落盘成功', rec.added === 2 && fs.existsSync(file), JSON.stringify(rec))
+  // 回归：实时写入传的是 camelCase 便签（taskGoal/noteId/goalDone/readPointers/constraints），任务卡标题与文件位置不能丢。
+  const liveRec = store.record(
+    {
+      taskGoal: '修登录页：别动后端',
+      noteId: 'live-task',
+      goalDone: false,
+      changes: [{ what: '改了 note.js 的 X', status: 'verified' }],
+      deadEnds: [],
+      readPointers: ['lib/handoff.js#L1-L9'],
+      constraints: [],
+    },
+    { project: 'default-workspace', projectPath: 'C:\\x\\default-workspace', sessionId: 'session-live', seq: 8, at: 6000 },
+  )
+  const liveTask = store.tasks({ project: 'default-workspace', query: '修登录页' })[0]
+  check('分类库：实时 record 传 camelCase 便签 → 任务卡标题/文件/状态正确',
+    liveRec.task && liveTask && liveTask.title.startsWith('修登录页') && liveTask.status === 'active'
+      && liveTask.files.includes('note.js') && liveTask.files.includes('lib/handoff.js') && liveTask.noteId === 'live-task',
+    JSON.stringify(liveTask))
+  store.record(
+    { taskGoal: '修登录页：别动后端', noteId: 'live-task', goalDone: true, changes: [{ what: '改了 note.js 的 X', status: 'verified' }], deadEnds: [] },
+    { project: 'default-workspace', sessionId: 'session-live', seq: 9, at: 7000 },
+  )
+  check('分类库：goalDone → 任务卡已完成', store.tasks({ project: 'default-workspace', query: '修登录页' })[0].status === 'done')
+  const store2 = createLibraryStore({ filePath: file, maxEntries: 50 })
+  check('分类库：新进程（新 store）读到库', store2.stats().total === 3 && store2.search({ query: '持久化' }).length === 2)
+  saveLibrary(file, loadLibrary(file))
+  check('分类库：文件被外部更新后自动重读', store2.stats().total === 3)
+  fs.writeFileSync(file, '{broken', 'utf8')
+  check('分类库：库文件损坏→当空库不抛异常', createLibraryStore({ filePath: file }).stats().total === 0)
+  fs.rmSync(tmpDir, { recursive: true, force: true })
+
+  check('分类库：默认路径 $DSH_HOME/handoff-note/library.json',
+    defaultLibraryFile({ DSH_HOME: 'C:\\home\\.dsh' }, 'C:\\Users\\x') === path.join('C:\\home\\.dsh', 'handoff-note', 'library.json'))
+  check('分类库：cwd → 项目名',
+    projectOfCwd('C:\\Users\\Administrator\\Documents\\deepseek-harness\\default-workspace') === 'default-workspace'
+      && projectOfCwd('C:\\yixi') === 'yixi' && projectOfCwd('') === '')
+  const lcfg = normalizeConfig({})
+  check('分类库：默认启用 + 摘要预算 1200 + 上限 1000',
+    lcfg.libraryEnabled === true && lcfg.libraryDigestChars === 1200 && lcfg.libraryMaxEntries === 1000)
+  check('分类库：默认只在还没有自己便签时注入摘要（写下便签后不带）',
+    lcfg.libraryDigestOnlyWithoutNote === true && normalizeConfig({ libraryDigestOnlyWithoutNote: false }).libraryDigestOnlyWithoutNote === false)
+  check('分类库：librarySkipPresets 解析',
+    JSON.stringify(normalizeConfig({ librarySkipPresets: ['fishbowl-town'] }).librarySkipPresets) === JSON.stringify(['fishbowl-town']))
+
+  // 摘要按最近出现排（「以前做过什么」默认看最近的往期条目；更早的用 search 查）。
+  const ranked = emptyLibrary()
+  upsertEntries(ranked, [
+    entry('done', '较早做过的条目', { status: 'verified', sessionId: 's-old', seq: 1, at: 1000 }),
+    entry('done', '最近做过的条目', { status: 'verified', sessionId: 's-new', seq: 2, at: 9000 }),
+    entry('fail', '较早的失败总结', { sessionId: 's-old', seq: 3, at: 1000 }),
+    entry('fail', '最近的失败总结', { sessionId: 's-new', seq: 4, at: 9000 }),
+  ], { maxEntries: 50, at: 9500 })
+  const rankedDigest = buildDigest(ranked, { project: 'default-workspace', maxDone: 1, maxFail: 1, maxChars: 1200 })
+  check('分类库摘要：默认按最近挑（做过的与失败总结各一条）',
+    rankedDigest.includes('最近做过的条目') && !rankedDigest.includes('较早做过的条目')
+      && rankedDigest.includes('最近的失败总结') && !rankedDigest.includes('较早的失败总结'),
+    rankedDigest)
+  check('分类库搜索：能查到更早的条目（摘要外的靠 search）',
+    searchEntries(ranked, { query: '较早 失败' }).some((h) => h.text === '较早的失败总结'))
+
+  // --- 0.1.9 追加：任务归类卡（小便签标题 / 文件位置 / 结束归类）-------------
+  const demoText = '改了 C:\\yixi\\dsh-yixi\\core\\townsleep.js 和 lib/handoff.js#L10-L20，还有 package.json；不是 0.1.9'
+  const demoPaths = extractPaths(demoText)
+  check('路径抽取：绝对路径 / 相对路径 / 文件名，不误报版本号',
+    demoPaths.includes('C:\\yixi\\dsh-yixi\\core\\townsleep.js') && demoPaths.includes('lib/handoff.js')
+      && demoPaths.includes('package.json') && !demoPaths.some((p) => p.includes('0.1.9')), JSON.stringify(demoPaths))
+  const prosePaths = extractPaths('文件位置：tasks/task、ss/grep/systemctl、2.99/fab、q/near、-v/-V/-t/openssl、emptyLibrary/normalizeLibrary')
+  check('路径抽取：不把散文里的斜杠/命令当文件位置', prosePaths.length === 0, JSON.stringify(prosePaths))
+  const bracePaths = extractPaths('改了 C:/yixi/dsh-yixi/{core/townsleep.js、app.js、modules/timers.js、index.js} 这几个')
+  check('路径抽取：展开 {a.js、b.js} 简写',
+    bracePaths.length === 4 && bracePaths.includes('C:/yixi/dsh-yixi/core/townsleep.js') && bracePaths.includes('C:/yixi/dsh-yixi/app.js'),
+    JSON.stringify(bracePaths))
+  check('任务标题：取 task_goal 第一句并限长',
+    titleOfNote({ taskGoal: '修复登录页；别动后端' }) === '修复登录页' && titleOfNote({ taskGoal: 'x'.repeat(80) }).length <= 44)
+
+  const tlib = emptyLibrary()
+  const t1 = upsertTaskFromNote(tlib, {
+    noteId: 'task-a',
+    taskGoal: '做 A 任务：改 x',
+    changes: [{ what: '改 lib/a.js 的 X', status: 'verified' }, { what: '加 node.js 脚本', status: 'unverified' }],
+    deadEnds: ['试过 Y 失败，因为 Z'],
+    readPointers: ['lib/b.ts#L1-L20'],
+  }, { project: 'default-workspace', projectPath: 'C:\\x\\default-workspace', sessionId: 'session-1', seq: 10, at: 1000 })
+  check('任务卡：写入即建卡（标题/计数/文件/状态/来源）',
+    tlib.tasks.length === 1 && t1.title.startsWith('做 A 任务') && t1.done === 2 && t1.fail === 1
+      && t1.files.includes('lib/a.js') && t1.files.includes('lib/b.ts') && t1.status === 'active'
+      && t1.lastSeq === 10 && t1.sessionId === 'session-1', JSON.stringify(t1))
+  const t1b = upsertTaskFromNote(tlib, {
+    noteId: 'task-a',
+    taskGoal: '做 A 任务：改 x',
+    changes: [{ what: '改 lib/a.js 的 X', status: 'verified' }],
+    deadEnds: [],
+    goalDone: true,
+  }, { project: 'default-workspace', sessionId: 'session-1', seq: 12, at: 2000 })
+  check('任务卡：同一任务多次写入合并（不新增卡；goal_done→已完成；计数更新）',
+    tlib.tasks.length === 1 && t1b.id === t1.id && t1b.status === 'done' && t1b.done === 1 && t1b.fail === 0
+      && t1b.files.includes('lib/a.js'), JSON.stringify(t1b))
+  const t1c = upsertTaskFromNote(tlib, {
+    noteId: 'task-a',
+    taskGoal: '做 A 任务：改 x',
+    changes: [{ what: '改 lib/a.js 的 X', status: 'verified' }],
+    deadEnds: ['最终失败点'],
+  }, { project: 'default-workspace', sessionId: 'session-1', seq: 15, at: 3000, closed: true })
+  check('任务卡：clear（closed）→ 已结束，保留标题/计数/文件',
+    tlib.tasks.length === 1 && t1c.status === 'closed' && t1c.closedAt === 3000 && t1c.fail === 1
+      && t1c.title.startsWith('做 A 任务'), JSON.stringify(t1c))
+  const t2 = upsertTaskFromNote(tlib, {
+    taskGoal: '另一个任务：修 window.js',
+    changes: [{ what: '改 window.js', status: 'verified' }],
+    deadEnds: [],
+  }, { project: 'default-workspace', sessionId: 'session-2', seq: 20, at: 4000 })
+  check('任务卡：无 noteId 时按会话归类；不同任务各一张卡',
+    tlib.tasks.length === 2 && t2.id !== t1.id && t2.title.startsWith('另一个任务'), JSON.stringify(tlib.tasks.map((t) => t.title)))
+  check('任务卡：listTasks 最近在前 & 关键词过滤',
+    listTasks(tlib, { project: 'default-workspace' })[0].id === t2.id && listTasks(tlib, { query: 'window.js' }).length === 1)
+  check('任务卡：findTask 按 id 前缀 / 关键词、查不到返回 null',
+    (() => {
+      const byPrefix = findTask(tlib, { id: t1.id.slice(0, 6) })
+      return Boolean(byPrefix) && byPrefix.id === t1.id && findTask(tlib, { query: '不存在的标题' }) === null
+    })())
+  check('任务卡：taskEntries 能取到该任务条目（做过的 / 失败总结）', (() => {
+    const entries = taskEntries(tlib, t1, { limit: 5 })
+    return Array.isArray(entries.done) && Array.isArray(entries.fail)
+  })())
+  check('任务卡：formatTaskLine 含状态/标题/计数/文件',
+    formatTaskLine(t1c).includes('[已结束]') && formatTaskLine(t1c).includes('做过的 1 / 失败 1') && formatTaskLine(t1c).includes('lib/a.js'))
+
+  const tasksDigest = buildTaskDigest(tlib, { project: 'default-workspace', maxChars: 1200 })
+  check('任务标题摘要：带标题索引/项目/状态/计数/文件/id',
+    tasksDigest.startsWith('## 便签纸 · 分类库（往期任务小便签') && tasksDigest.includes('先扫标题')
+      && tasksDigest.includes('[已结束]') && tasksDigest.includes('做 A 任务') && tasksDigest.includes('做过的')
+      && tasksDigest.includes('lib/a.js') && tasksDigest.includes(t1.id), tasksDigest)
+  check('任务标题摘要：排除当前会话（自己）',
+    !buildTaskDigest(tlib, { project: 'default-workspace', excludeSession: 'session-1' }).includes('做 A 任务')
+      && buildTaskDigest(tlib, { project: 'default-workspace', excludeSession: 'session-1' }).includes('另一个任务'))
+  check('任务标题摘要：空项目/无任务返回空串',
+    buildTaskDigest(tlib, { project: 'nope' }) === '' && buildTaskDigest(emptyLibrary(), { project: 'default-workspace' }) === '')
+  check('store.digest：有任务卡走任务标题摘要；store.closeTask 标记结束并落盘', (() => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hn-task-'))
+    const f = path.join(tmp, 'library.json')
+    const s = createLibraryStore({ filePath: f })
+    const before = s.digest({ project: 'default-workspace' })
+    s.record({
+      noteId: '',
+      taskGoal: '新任务摘要标题',
+      changes: [{ what: '改 lib/x.js', status: 'verified' }],
+      deadEnds: ['失败 Z'],
+    }, { project: 'default-workspace', sessionId: 'sess-new', seq: 1, at: 100 })
+    const after = s.digest({ project: 'default-workspace' })
+    const closed = s.closeTask({
+      noteId: '',
+      taskGoal: '新任务摘要标题',
+      changes: [{ what: '改 lib/x.js', status: 'verified' }],
+      deadEnds: ['失败 Z'],
+    }, { project: 'default-workspace', sessionId: 'sess-new', seq: 2, at: 200 })
+    const again = createLibraryStore({ filePath: f })
+    const task = again.tasks({ project: 'default-workspace' })[0]
+    const statsAfter = again.stats()
+    fs.rmSync(tmp, { recursive: true, force: true })
+    return before === '' && after.includes('往期任务小便签') && after.includes('新任务摘要标题') && after.includes('lib/x.js')
+      && closed && closed.status === 'closed' && task && task.status === 'closed' && task.closedAt === 200 && statsAfter.tasks === 1
   })())
 }
 

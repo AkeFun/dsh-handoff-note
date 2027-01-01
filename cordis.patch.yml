@@ -25,6 +25,18 @@
         # 后台自动房间（鱼缸房间 preset）完全不提醒。
         remindSkipPresets:
           - fishbowl-town
+        # --- 分类库（跨会话继承：做过的 / 失败总结）---
+        # 写便签时把 changes / dead_ends 沉淀到 $DSH_HOME/handoff-note/library.json；
+        # 新会话系统提示自动带本项目摘要（≤1200 字，排除当前会话），handoff_library 可查详情。
+        libraryEnabled: true
+        libraryDigestChars: 1200
+        # 只在当前会话还没有自己的便签时注入摘要（新任务起步继承往期）；写下便签后由当前便签接管，
+        # 不再每次请求都重复带分类库摘要（可用 handoff_library 查）。
+        libraryDigestOnlyWithoutNote: true
+        libraryMaxEntries: 1000
+        # 后台房间不读不写分类库。
+        librarySkipPresets:
+          - fishbowl-town
         # --- 换窗（接管压缩）---
         # 满 80% 触发，最近 16% 原样保留。
         # DSH 0.4.0-alpha.1 起宿主 retainTail 默认 false；保留尾部必须显式 true。

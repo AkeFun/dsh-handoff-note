@@ -27,6 +27,8 @@
 | `window.js` | 换窗：继承宿主 `BasicCompactionEngine`，只覆写 `summarize()`；工具 `handoff_window` |
 | `lib/handoff.js` | 便签的纯函数：字段规范、折叠、校验、评分、渲染 |
 | `lib/window.js` | 换窗的纯函数：重建清单装配、便签闸门决策 |
+| `lib/library.js` | 分类库的纯函数 + 文件存取：条目/任务卡、路径抽取、标题索引摘要、去重/搜索 |
+| `tools/backfill-library.mjs` | 回填历史会话的「做过的 / 失败总结」与任务卡进分类库 |
 
 两半共用同一份 `config`（便签键 + 换窗键 + 宿主压缩引擎键）。`window.js` 会把便签/换窗自己的键挑出来，
 其余交给宿主压缩引擎——宿主不认识的键会让这一行插件不激活（失败即显）。
@@ -256,6 +258,12 @@ DSH 不允许插件往会话里追加新类型的事件，所以插件不另存�
 | `remindSkipPresets` | `[]` | 这些 agent preset 的会话完全不提醒；本包默认 `['fishbowl-town']`。 |
 | `activityTurns` | `6` | 自动记录汇总最近几轮的工具成功/失败。 |
 | `activityMaxChars` | `800` | 自动记录文本上限。 |
+| `libraryEnabled` | `true` | 分类库总开关（采集 + 摘要注入 + `handoff_library` 工具）。 |
+| `libraryFile` | `''`（默认 `$DSH_HOME/handoff-note/library.json`） | 自定义库文件路径。 |
+| `libraryDigestChars` | `1200` | 自动注入系统提示的往期任务标题索引字数上限；`0` = 不注入（只采集与查询）。 |
+| `libraryDigestOnlyWithoutNote` | `true` | 只在当前会话还没有自己的便签时注入标题索引（新任务起步继承）；写下便签后由当前便签接管，不再每次请求重复带（要查用 `handoff_library`）；`false` = 有便签也一直带。 |
+| `libraryMaxEntries` | `1000` | 库最多保留条数（超出按最近出现保留）。 |
+| `librarySkipPresets` | `[]`；本包 patch 设 `['fishbowl-town']` | 这些 agent preset 的会话不读不写分类库。 |
 | `sectionOrder` | `2450` | 系统提示段的顺序号；默认紧跟 goal（2400）之后。 |
 
 ### 换窗
@@ -281,13 +289,13 @@ DSH 不允许插件往会话里追加新类型的事件，所以插件不另存�
   `retainRatio: 0.16`，所以 1M 窗口下仍是 80% 触发、保留最近 16% 原文。
 - **已验**：0.3.0-rc.5 上换窗端到端实测（旧版 0.1.6/0.1.7；`compaction/summary` 里 `provider=handoff-window`、
   `model=note-assembly`、无 `llmStreamCall`）；`standard`、`cordis` 两个 preset 走本引擎。0.4.0-rc.1 / 0.4.0-rc.2 上
-  工具、系统提示段、提醒、配置、自检均验证过；**0.4 下首次自动换窗（到 80%）尚未观测到**——发生时应看到
-  `compaction/summary` 带 `provider=handoff-window`、`model=note-assembly`，且没有 `llmStreamCall` / `rawOutput` / `usage`
-  字段（记录里并没有 `llm` 这个字段，旧文档写的 `llm=false` 不准确）。
+  工具、系统提示段、提醒、配置、自检均验证过。**0.4.0-rc.2 下首次真实自动换窗已观测**（session `45d526dd`，12-31 14:35 本地）：
+  `compaction/summary` 带 `provider=handoff-window`、`model=note-assembly`、无 `llmStreamCall` / `rawOutput` / `usage`
+  字段（记录里并没有 `llm` 这个字段，旧文档写的 `llm=false` 不准确），重建段 477 字，尾部原始消息保留。
 - **多 preset**：5 个内置 preset 的压缩组结构相同（同一 `compaction-basic` 行被本包 patch 停用，回落到本引擎）；
   `chat` / `minimal` / `ptc` 未实测。若某个 preset 换了压缩后端行 id，换窗不会接管——升级后看 `handoff_window status`
   与 `compaction/summary.provider`。
-- **自检**：`node test/_selftest_handoff.mjs`（231 项：纯函数 + 闸门流程/裁剪顺序/自动归档/敏感信息/提醒地板）。
+- **自检**：`node test/_selftest_handoff.mjs`（275 项：纯函数 + 闸门流程/裁剪顺序/自动归档/敏感信息/提醒地板/分类库与任务卡）。
 - **旧会话**：早期版本写入的便签没有 `mode` 字段，按现在的合并规则会参与并集；想清掉误留条目，写一次 `mode:"replace"` 即可。
   早期版本里因超容量被拒（但当时返回成功文本）的写入，现在会作为已落库事件参与折叠；再写一次即恢复。
 
@@ -308,3 +316,66 @@ DSH 不允许插件往会话里追加新类型的事件，所以插件不另存�
   打印宿主版本与引擎来源；升级 DSH 后先跑一次自检。
 - `tokenMeter` 是硬依赖（Cordis 的 `inject` 没有 optional 形式）：缺失时插件不加载，而不是静默降级；
   `status` 里的「上下文占用」因此总能给出数值或明确的「未知」。
+
+## 13. 分类库与任务归类卡（跨会话继承）
+
+**目的**：原来的任务连续（便签 + 换窗）不变；再加一个旁路库，把往期会话里的「做过的」（`changes`）与
+「失败总结」（`dead_ends`）沉淀下来；并把每次任务归成一张「任务卡」，新会话自动继承本项目往期任务的
+**小便签标题索引**——先扫标题找相关任务和文件位置，减少重复任务、重复查询、忘了位置重查全代码。
+
+**任务卡（`tasks`）**
+
+- 字段：`id`（12 位，由 `project + noteId`（无 noteId 时 `project + sessionId`）哈希而来）、`project`、`projectPath`、
+  `title`（`titleOfNote`：`task_goal` 第一句到 `；/。`，≤44 字）、`noteId`、`sessionId`、`status`
+  （`active` 进行中 / `done` 已完成（便签 `goalDone:true`）/ `closed` 已结束（`handoff_note clear`））、`done` / `fail`
+  （生效便签的 changes / deadEnds 条数）、`files`（涉及文件，≤16）、`lastSeq`、`startedAt` / `updatedAt` / `closedAt`。封顶 300 张，按最近更新保留。
+- **文件位置**：`extractPaths` 从文本抽路径——Windows 绝对路径照收；相对路径/裸文件名必须带已知扩展名
+  （`js/mjs/cjs/ts/tsx/jsx/json/md/py/yml/yaml/css/html/svg/ps1/sh/bat/toml`），不把散文里的 `tasks/task`、`ss/grep/systemctl`
+  当路径；`C:/dir/{a.js、b.js}` 这种简写会展开成逐个文件。`filesFromNote` 汇总该便签的 changes / deadEnds / readPointers / constraints。
+  条目输出（`formatEntry`）与任务卡详情、`handoff_library` 的 `search` / `tasks` / `task` 都会带「文件：…」。
+- **写入即归类**：`handoff_note write` / `import` 走 `libraryStore.record` → `entriesFromNote` + `upsertTaskFromNote`；
+  `clear` 走 `closeTask`（把任务记为已结束并保留标题/计数/文件/来源）；`goal_done: true` 的写入把任务记为已完成。
+  写便签结果里会提示「分类库：新增 N 条」/ 清空时提示任务卡已记为「已结束」。
+- **任务前扫描**：`buildTaskDigest` 生成标题索引段（`handoff-library`，`order 2460`）：只取当前项目、**排除当前会话**、
+  按最近更新排最多 10 个任务，每个一行 `· [状态] 标题 — 做过的 N / 失败 M · 文件：…（id）`，总长 ≤ `libraryDigestChars`（默认 1200）。
+  库里没有任务卡时 `store.digest` 退回旧的条目摘要 `buildDigest`。
+
+**采集**
+
+- 每次 `handoff_note write` / `import` 成功后，把生效便签的 `changes`（做过的，带 verified/unverified/failed）与
+  `dead_ends`（失败总结）记进库；之后的自动归档/裁剪不影响库里已有的条目（归档不影响，库也不影响归档）。
+- 每条含：`kind`（`done` / `fail`）、`text`、`project`（会话 `header.cwd` 的目录名，如 `default-workspace`、`yixi`）、
+  来源（`sessionId` + 写便签时的 `seq` + `noteId`）、`seen`（出现次数）、`at` / `lastSeenAt`。
+- 去重键 = `kind + project + 规范化文本`（折叠空白、忽略大小写）；跨会话重复出现只合并：更新最近来源、累加 `seen`、更新状态。
+- 含疑似敏感凭据（`scanSensitive` 命中）的条目不采集；`librarySkipPresets`（本包 `['fishbowl-town']`）里的 preset 会话不读不写。
+- 库文件默认 `$DSH_HOME/handoff-note/library.json`（`DSH_HOME` 缺省 `~/.dsh`；`libraryFile` 可覆盖）；
+  `libraryMaxEntries`（默认 1000）超出按 `lastSeenAt` 保留最近的；原子写（临时文件 + 改名），损坏时当空库不抛异常。
+
+**继承（自动注入，免查询）**
+
+- 每个 agent 多挂一段系统提示 `handoff-library`（`order = sectionOrder + 10 = 2460`），由 `store.digest` 生成：
+  有任务卡时走 `buildTaskDigest`（往期任务小便签标题索引，见上）；没有任务卡时退回 `buildDigest` 条目摘要
+  （只取当前项目、排除当前会话；先预留约 40% 预算给「失败总结」，其余给「做过的」（`verified` 优先）；
+  按最近出现排序；每条截到约 92 字；总长 ≤ `libraryDigestChars`；放不下时注明「另有 N 条」）。
+  项目为空或本项目没有往期记录时该段为空、不注入。
+- 便签不在的新会话同样会带上这段（只要本项目有往期条目）——这就是跨会话继承；后台 preset 跳过。
+- **只在没有自己的便签时注入**（`libraryDigestOnlyWithoutNote`，默认 `true`）：新任务起步、本会话还没写便签时带分类库摘要；
+  一旦本会话写下自己的便签，就由当前便签接管，不再每次请求重复带分类库摘要（要用时 `handoff_library` 查）。
+  这样下一个任务不会被「整张便签」拖着走：便签段只属于它所在的会话；新会话最多只带 ≤ `libraryDigestChars` 字的摘要。`false` 可恢复成一直带。
+
+**按需查（`handoff_library`，只读）**
+
+- `tasks`：往期任务标题列表（`project` 默认当前会话项目、`query` 过滤标题/文件、`limit`）；`task`：按 `id`（可前缀）或 `query`
+  看一张任务卡——状态、项目、来源（`dsh-session:<会话>#seq=<n>`）、涉及文件、最近做过的 / 失败总结（各带文件位置与来源）。
+- `search`：`query` 关键词（中文按 2-gram 部分匹配），可按 `kind` / `project` 过滤，按相关度 + 最近排序；
+  每条返回 `[做过的·已验] 文本（项目 X；来源 dsh-session:<会话>#seq=<n>；文件：…）`（失败总结同理，来源可回捞）。
+- `list`：最近条目，可按 `kind` / `project` 过滤；`stats`：总数、按类别、按项目、任务卡计数、库文件位置、最近更新。
+- `status` 里也带一行分类库统计（`做过的 X 条（已验…）· 失败总结 Y 条 · 共 N 条 · 任务卡 N 个（进行中/已完成/已结束）`）。
+
+**回填**：`node tools/backfill-library.mjs` 扫描 `$DSH_HOME/sessions` 的会话日志：跳过 `librarySkipPresets` 的会话；
+对每个未失败（`isError` 不为真）的 `handoff_note` write / import 调用，取其参数里的 `changes` / `dead_ends`
+（包含后来被自动归档的旧条目），以写调用的 `seq` 为来源记入库；同时用 `foldNote` 折叠该会话的最终便签建 / 更新任务卡：
+仍有便签且 24 小时内有写入 → 进行中；清空过或超过 24 小时没再更新 → 已结束；`goal_done` → 已完成。去重合并、可重复运行；`--dry-run` 只统计不写盘。
+
+**与原有机制的关系**：便签段仍是当前会话的状态来源；分类库是只读补充，不参与换窗装配（重建段仍只说「便签在系统提示里」），
+也不改提醒逻辑。`handoff_library` 只读，不写库。关掉分类库（`libraryEnabled: false`）不影响便签与换窗。

@@ -41,6 +41,16 @@ import {
   shrinkWarning,
   validateWrite,
 } from './lib/handoff.js'
+import {
+  KIND_LABEL,
+  TASK_STATUS_LABEL,
+  createLibraryStore,
+  defaultLibraryFile,
+  formatEntry,
+  formatTaskLine,
+  projectOfCwd,
+  statsLine as libraryStatsLine,
+} from './lib/library.js'
 
 // Cordis 的 inject 只支持「数组（全部必需）」或「服务名 → 拦截配置」的映射，没有 required/optional
 // 之分（见 app.asar 内 cordis registry.ts 的 `type Inject = (keyof M)[] | { [K in keyof M]?: M[K] }`）。
@@ -91,6 +101,7 @@ const TOOL_DESCRIPTION = [
   '完整性按「合并后实际生效的便签」判，所以更新时只写新增的就行）；死路/剩余计划/已读指针/状态快照缺失不会拒绝，只提示完整性。',
   '并集撞上限时会先自动归档最旧的旧条目（旧内容仍在会话日志里，可回捞；这次新写的内容都保留），不用整篇重写；只有新写的内容本身就超限才会被拒。',
   '不要把密码、令牌、密钥写进便签：便签会长期留在会话日志里、每次随请求发送，还可能被 export 分享；凭据写成指针（如「凭据见 xxx」）。',
+  '便签里的「已做改动」与「死路」会自动沉淀进跨会话的「分类库」并更新任务卡；任务结束用 clear 会把它记为「已结束」。新会话（还没写自己的便签时）系统提示会自动带上本项目往期任务的「小便签标题索引」（标题/做过的数/失败数/文件位置），写下自己的便签后由当前便签接管；要查细节/位置用 handoff_library（tasks / task / search / list）。',
   'state_snapshot 可以写字符串数组，也可以写 KV 对象（{pool_size: 50} 会展开成 pool_size=50）。',
   '任务或阶段做完了就加 goal_done:true，插件只提醒一次收尾（clear 或写新的阶段便签）。',
 ].join('')
@@ -243,6 +254,35 @@ export function apply(ctx, rawConfig = {}) {
   const sessionIdOf = (session) => (session && session.id ? String(session.id) : '')
   const instanceId = `${instanceSeq}-${randomUUID().slice(0, 4)}`
 
+  // --- 分类库（跨会话继承：做过的 / 失败总结）--------------------------------
+  // 原任务连续（便签 + 换窗）不变；库是旁路：写便签时采集 changes / dead_ends，
+  // 新会话自动注入本项目摘要（免模型大量查询），handoff_library 工具负责按需查详情。
+  const libraryEnabled = config.libraryEnabled !== false
+  const libraryFile = config.libraryFile || defaultLibraryFile()
+  const libraryStore = libraryEnabled
+    ? createLibraryStore({ filePath: libraryFile, maxEntries: config.libraryMaxEntries })
+    : null
+  const presetOf = (session) => {
+    try {
+      const header = session && session.header && typeof session.header === 'object' ? session.header : null
+      return header && typeof header.agentPreset === 'string' ? header.agentPreset : ''
+    } catch {
+      return ''
+    }
+  }
+  const librarySkipped = (session) => {
+    const preset = presetOf(session)
+    return Boolean(preset && config.librarySkipPresets.includes(preset))
+  }
+  const libraryProjectOf = (session) => {
+    try {
+      const cwd = session && session.header && typeof session.header.cwd === 'string' ? session.header.cwd : ''
+      return cwd ? projectOfCwd(cwd) : ''
+    } catch {
+      return ''
+    }
+  }
+
   /** 本会话当前的有效容量上限：窗口比例与硬上限取小（窗口读不到时退回硬上限）。 */
   function currentLimit(session) {
     const pressure = readPressure(ctx, session)
@@ -267,6 +307,90 @@ export function apply(ctx, rawConfig = {}) {
       if (turn > fallback) fallback = turn
     }
     return fallback
+  }
+
+  /** 本次 handoff_note 调用在会话日志里的 seq（tool/call 已先落库），用作分类库条目的来源指针。 */
+  function currentSeqOf(session, callId) {
+    try {
+      const events = eventsOf(session)
+      if (!Array.isArray(events)) return null
+      let last = null
+      for (const event of events) {
+        if (!event) continue
+        if (typeof event.seq === 'number') last = event.seq
+        const data = event.data
+        if (event.type === 'tool/call' && data && data.name === TOOL_NAME && callId && String(data.callId) === String(callId)) {
+          return event.seq
+        }
+      }
+      return last
+    } catch {
+      return null
+    }
+  }
+
+  /**
+   * 把一张便签的「已做改动」「死路」沉淀进分类库（跨会话继承用）。
+   * - 只记不含疑似凭据的条目（库文件同样会长期留在本机）；
+   * - 后台 preset（librarySkipPresets）不采集；
+   * - 失败不影响便签写入本身（旁路）。
+   */
+  function recordLibrary(session, note, seq) {
+    if (!libraryStore || !note || librarySkipped(session)) return null
+    try {
+      const changes = (Array.isArray(note.changes) ? note.changes : []).filter((change) => change && change.what && scanSensitive(change.what).count === 0)
+      const deadEnds = (Array.isArray(note.deadEnds) ? note.deadEnds : []).filter((line) => typeof line === 'string' && line.trim() && scanSensitive(line).count === 0)
+      const header = session && session.header && typeof session.header === 'object' ? session.header : null
+      // 任务卡需要整张便签的关键字段（标题取 taskGoal、来源带 noteId、结束看 goalDone、文件位置含指针/约束）。
+      const readPointers = (Array.isArray(note.readPointers) ? note.readPointers : []).filter((line) => typeof line === 'string')
+      const constraints = (Array.isArray(note.constraints) ? note.constraints : []).filter((line) => typeof line === 'string')
+      return libraryStore.record({
+        taskGoal: note.taskGoal || '',
+        noteId: note.noteId || '',
+        goalDone: note.goalDone === true,
+        changes,
+        deadEnds,
+        readPointers,
+        constraints,
+      }, {
+        project: libraryProjectOf(session),
+        projectPath: header && typeof header.cwd === 'string' ? header.cwd : '',
+        sessionId: sessionIdOf(session),
+        seq: seq ?? null,
+        noteId: note.noteId || '',
+      })
+    } catch (error) {
+      log.debug('分类库采集失败：', error?.message || error)
+      return null
+    }
+  }
+
+  /** 系统提示里的分类库摘要（本项目、排除当前会话、按最近优先、按字数预算自动裁剪）。 */
+  function renderLibrarySection(agent) {
+    try {
+      if (!libraryStore || !(config.libraryDigestChars > 0)) return ''
+      const session = sessionOf(agent)
+      if (!session || librarySkipped(session)) return ''
+      const project = libraryProjectOf(session)
+      if (!project) return ''
+      // 只在还没有自己的便签时注入：新任务起步继承往期；本会话写过便签后由当前便签接管，
+      // 不再每次请求重复带分类库摘要（要查仍可 handoff_library）。config 可关掉这个限制。
+      if (config.libraryDigestOnlyWithoutNote !== false) {
+        try {
+          if (readState(session).note) return ''
+        } catch {
+          // 读不到便签状态就照常注入。
+        }
+      }
+      return libraryStore.digest({
+        project,
+        maxChars: config.libraryDigestChars,
+        excludeSession: sessionIdOf(session),
+      })
+    } catch (error) {
+      log.debug('渲染分类库摘要失败：', error?.message || error)
+      return ''
+    }
   }
 
   /** 记一次「提醒后确实写了便签」：同轮或相邻一轮算响应，之后清掉待观察状态。 */
@@ -315,14 +439,24 @@ export function apply(ctx, rawConfig = {}) {
     const systemPrompt = agent.ctx && agent.ctx.systemPrompt
     if (!systemPrompt || typeof systemPrompt.section !== 'function') return
     try {
-      const dispose = systemPrompt.section({
+      const disposeNote = systemPrompt.section({
         name: SECTION_NAME,
         order: config.sectionOrder,
         interpolate: false,
         text: () => renderSection(agent),
       })
+      // 分类库摘要单独一段（order + 10）：便签不在的新会话也能继承往期的做过的 / 失败总结。
+      const disposeLibrary = libraryStore && config.libraryDigestChars > 0
+        ? systemPrompt.section({
+          name: 'handoff-library',
+          order: config.sectionOrder + 10,
+          interpolate: false,
+          text: () => renderLibrarySection(agent),
+        })
+        : null
       wired.add(agent)
-      if (typeof dispose === 'function') {
+      for (const dispose of [disposeNote, disposeLibrary]) {
+        if (typeof dispose !== 'function') continue
         disposers.add(dispose)
         // 段本身挂在 agent 的作用域里，agent 销毁时自动移除；这里只是插件卸载时兜底。
         const forget = () => disposers.delete(dispose)
@@ -380,10 +514,19 @@ export function apply(ctx, rawConfig = {}) {
           const activityLine = describeActivity(activity)
           const telemetryLine = describeTelemetry(telemetry)
           const sessionLine = describeSessionTelemetry(sessionTelemetry.get(session))
+          const libraryLine = libraryStore
+            ? (() => {
+              try {
+                return `分类库：${libraryStatsLine(libraryStore.stats())}（库文件 ${libraryStore.filePath}；本项目摘要自动注入，排除本会话自己的条目）`
+              } catch {
+                return '分类库：读取失败（库文件可能损坏）'
+              }
+            })()
+            : '分类库：未启用（libraryEnabled=false）'
           if (!state.note) {
-            return `${body}\n\n${meter}\n${capLine}\n${cooldownLine}\n${sessionLine}\n${telemetryLine}\n\n${activityLine}\n\n要开始记录就用 ${TOOL_NAME}（action: "write"）写一张；字段见工具描述。`
+            return `${body}\n\n${meter}\n${capLine}\n${cooldownLine}\n${sessionLine}\n${libraryLine}\n${telemetryLine}\n\n${activityLine}\n\n要开始记录就用 ${TOOL_NAME}（action: "write"）写一张；字段见工具描述。`
           }
-          return `${body}\n\n${meter}\n${capLine}\n${cooldownLine}\n${sessionLine}\n${telemetryLine}\n\n${activityLine}\n\n这张便签会在每次请求的系统提示里出现（归档指针指向本会话日志，压缩也能回捞）。`
+          return `${body}\n\n${meter}\n${capLine}\n${cooldownLine}\n${sessionLine}\n${libraryLine}\n${telemetryLine}\n\n${activityLine}\n\n这张便签会在每次请求的系统提示里出现（归档指针指向本会话日志，压缩也能回捞）。`
             + `\n要换会话继续：action: "export" 拿便签 JSON，新会话 action: "import" 导进去；`
             + '默认写入即并集，要清空旧条目才加 mode:"replace"。'
         }
@@ -395,7 +538,26 @@ export function apply(ctx, rawConfig = {}) {
           sessionT(session).clears += 1
           goalPending.delete(session)
           reminderStreak.delete(session)
+          // 任务收尾：把任务卡标记为「已结束」，保留标题 / 做过的数 / 失败数 / 涉及文件 / 来源。
+          let closedTask = null
+          if (libraryStore && !librarySkipped(session)) {
+            try {
+              const header = session && session.header && typeof session.header === 'object' ? session.header : null
+              closedTask = libraryStore.closeTask(state.note, {
+                project: libraryProjectOf(session),
+                projectPath: header && typeof header.cwd === 'string' ? header.cwd : '',
+                sessionId: sessionIdOf(session),
+                seq: currentSeqOf(session, exec && exec.callId),
+                noteId: state.note.noteId || '',
+              })
+            } catch (error) {
+              log.debug('分类库关任务卡失败：', error?.message || error)
+            }
+          }
           return `已清空便签（清空前是 r${state.revision}）。之后不再注入便签段；归档指针指向本会话日志。`
+            + (closedTask
+              ? `\n任务卡已记为「已结束」：${closedTask.title}（做过的 ${closedTask.done} / 失败 ${closedTask.fail}；文件 ${(closedTask.files || []).length} 个；id ${closedTask.id}），以后任务前按标题能查到。`
+              : '')
         }
         if (action === 'export') {
           const state = readState(session)
@@ -428,6 +590,7 @@ export function apply(ctx, rawConfig = {}) {
           telemetry.imports += 1
           sessionT(session).imports += 1
           const quality = noteQuality(note)
+          const libResult = recordLibrary(session, note, currentSeqOf(session, exec && exec.callId))
           return [
             `便签已从其他会话导入（${chars} 字，上限 ${limit.label}）。`,
             `- 目标：${note.taskGoal}`,
@@ -435,6 +598,7 @@ export function apply(ctx, rawConfig = {}) {
             completenessLine(completeness),
             qualityLine(quality),
             ...warnings.filter((line) => line !== completenessLine(completeness)),
+            ...(libResult && libResult.added > 0 ? [`分类库：新增 ${libResult.added} 条（跨会话可用；handoff_library 可查）。`] : []),
             '从现在起它就是这个会话的交接便签，每次请求随系统提示出现；从「下一步」接着做，'
               + '不用重新查「已确认事实」，也不要再试「死路」。',
           ].filter(Boolean).join('\n')
@@ -483,6 +647,7 @@ export function apply(ctx, rawConfig = {}) {
         telemetry.noteCharsRecent.push(chars)
         if (telemetry.noteCharsRecent.length > 20) telemetry.noteCharsRecent.shift()
         const quality = noteQuality(note)
+        const libResult = recordLibrary(session, note, currentSeqOf(session, exec && exec.callId))
         noteReminderResponse(session, currentTurnOf(session, exec && exec.callId))
         // 标记完成 → 重新进入「待念一次」状态；clear 时会被清掉。
         if (note.goalDone) goalPending.add(session)
@@ -496,6 +661,9 @@ export function apply(ctx, rawConfig = {}) {
           ? '已标记任务完成（goal_done: true）：如果是收尾，建议 action:"clear" 清掉便签；'
             + '如果只是阶段完成，下一阶段开始时写一张新的阶段便签。'
           : ''
+        const libHint = libResult && libResult.added > 0
+          ? `分类库：新增 ${libResult.added} 条（跨会话可用；handoff_library 可查）。`
+          : ''
         // tool/call 已经写进会话日志，插件下一次折叠就能看到；这里回答的是「合并之后实际生效的便签」。
         return [
           `便签已写入（${chars} 字，上限 ${limit.label}）${merged ? ' · 已与上一版并集（约束/事实/死路/指针）' : ''}。`,
@@ -508,6 +676,7 @@ export function apply(ctx, rawConfig = {}) {
           ...warnings.filter((line) => line !== completenessLine(completeness)),
           archiveHint,
           warning,
+          libHint,
           goalHint,
           '这张便签以后每次请求都会随系统提示出现；上下文被压缩或换窗后，从「下一步」接着做，'
             + '不用重新查「已确认事实」，也不要再试「死路」。',
@@ -518,6 +687,131 @@ export function apply(ctx, rawConfig = {}) {
     log.info('便签纸工具已注册：', TOOL_NAME)
   } catch (error) {
     log.warn('注册便签工具失败：', error?.message || error)
+  }
+
+  // --- 1b. handoff_library：查分类库（跨会话继承：做过的 / 失败总结）------------
+  if (libraryStore) {
+    try {
+      const disposeLib = ctx.tools.register({
+        name: 'handoff_library',
+        description: [
+          '「分类库」：跨会话沉淀的「任务归类卡（小便签标题）」与「做过的 / 失败总结」——任务结束（clear）后单独归类，',
+          '每次任务前（本会话还没写便签时）系统提示会自动带本项目往期任务的小便签标题索引（标题 / 做过的数 / 失败数 / 涉及文件）。',
+          '先扫标题找相关任务，再按需用这里查细节：action:"tasks"（往期任务标题列表，可按 project / query 过滤）；',
+          'action:"task"（按 id 或 query 看一张任务卡：做过的 / 失败总结 / 文件位置 / 来源）；',
+          'action:"search"（query 关键词；可选 kind=done|fail、project、limit）；action:"list"（最近条目）；action:"stats"（统计、库文件位置）。只读，不改库。',
+        ].join(''),
+        parameters: {
+          type: 'object',
+          properties: {
+            action: { type: 'string', enum: ['tasks', 'task', 'search', 'list', 'stats'], description: 'tasks 列往期任务标题；task 看某张任务卡详情；search 按关键词查条目；list 列最近条目；stats 看统计。' },
+            id: { type: 'string', description: 'task 可选：任务卡 id（可只给前缀）。' },
+            query: { type: 'string', description: 'search 必填关键词；task 可用标题关键词定位；tasks 可过滤标题；中文可部分匹配。' },
+            kind: { type: 'string', enum: ['done', 'fail'], description: '可选：done=做过的，fail=失败总结。' },
+            project: { type: 'string', description: '可选：按项目（会话工作目录名）过滤，如 default-workspace；tasks 不填默认当前会话项目。' },
+            limit: { type: 'integer', description: '可选：返回条数，默认 8，最多 30。' },
+          },
+          required: ['action'],
+        },
+        output: { schema: { type: 'string' }, render: text },
+        timeoutMs: 15_000,
+        isConcurrencySafe: () => true,
+        async execute(args, exec) {
+          try {
+            const action = String((args && args.action) || 'list')
+            const kind = args && (args.kind === 'done' || args.kind === 'fail') ? args.kind : undefined
+            const project = args && typeof args.project === 'string' && args.project.trim() ? args.project.trim() : undefined
+            const limit = Math.max(1, Math.min(30, Math.round(Number(args && args.limit) || 8)))
+            const queryText = String((args && args.query) || '').trim()
+            const idText = String((args && args.id) || '').trim()
+            const currentSession = sessionOf(exec && exec.agent) || (exec && exec.session)
+            const currentProject = currentSession ? libraryProjectOf(currentSession) : ''
+            if (action === 'tasks') {
+              const scopedProject = project || currentProject || undefined
+              const tasks = libraryStore.tasks({
+                project: scopedProject,
+                query: queryText,
+                limit: Math.max(1, Math.min(50, Math.round(Number(args && args.limit) || 12))),
+              })
+              if (tasks.length === 0) {
+                return `没有匹配的往期任务卡${scopedProject ? `（项目 ${scopedProject}）` : ''}${queryText ? `（关键词「${queryText}」）` : ''}。`
+              }
+              return [
+                `分类库任务卡（小便签标题）${scopedProject ? ` · 项目 ${scopedProject}` : ''}：${tasks.length} 个（按最近更新）`,
+                ...tasks.map(formatTaskLine),
+                '提示：用 handoff_library action:"task" id:"<任务 id>" 看该任务的做过的 / 失败总结 / 文件位置与来源。',
+              ].join('\n')
+            }
+            if (action === 'task') {
+              if (!idText && !queryText) return 'task 需要 id 或 query（任务标题关键词）。'
+              const detail = libraryStore.taskDetail({
+                id: idText,
+                query: queryText,
+                project: project || currentProject || '',
+                limit: Math.max(1, Math.min(20, Math.round(Number(args && args.limit) || 8))),
+              })
+              if (!detail) {
+                return `没找到任务卡${idText ? `（id ${idText}）` : ''}${queryText ? `（关键词「${queryText}」）` : ''}。可以先用 tasks 列往期任务标题。`
+              }
+              const { task, entries } = detail
+              const files = (task.files || []).length ? task.files.join('、') : '（未记录到文件路径）'
+              return [
+                `任务卡：${task.title}`,
+                `- 状态：${TASK_STATUS_LABEL[task.status] || task.status}；项目：${task.project || '—'}；id：${task.id}${task.noteId ? `；noteId：${task.noteId}` : ''}`,
+                `- 来源：dsh-session:${task.sessionId || '?'}#seq=${task.lastSeq ?? '?'}；更新于 ${task.updatedAt ? new Date(task.updatedAt).toISOString() : '—'}`,
+                `- 涉及文件（${(task.files || []).length}）：${files}`,
+                `- 做过的（${task.done} 条；显示最近 ${entries.done.length} 条）：`,
+                ...entries.done.map((entry) => `  · [${entry.status === 'verified' ? '已验' : entry.status === 'failed' ? '失败' : '未验'}] ${entry.text}`),
+                `- 失败总结（${task.fail} 条；显示最近 ${entries.fail.length} 条）：`,
+                ...entries.fail.map((entry) => `  · ${entry.text}`),
+                '要更多细节可用 search 关键词或 list 查；要回捞原文按来源指针。',
+              ].join('\n')
+            }
+            if (action === 'stats') {
+              const stats = libraryStore.stats()
+              const projectLines = Object.entries(stats.projects || {})
+                .sort((a, b) => b[1].total - a[1].total)
+                .map(([name, counts]) => `  · ${name}：做过的 ${counts.done} 条 · 失败总结 ${counts.fail} 条`)
+                .join('\n')
+              return [
+                '分类库（跨会话：做过的 / 失败总结）',
+                `合计：${libraryStatsLine(stats)}`,
+                projectLines ? `按项目：\n${projectLines}` : '按项目：（空）',
+                `库文件：${libraryStore.filePath}（${stats.updatedAt ? `更新于 ${new Date(stats.updatedAt).toISOString()}` : '尚未写入'}）`,
+                '说明：写便签（handoff_note write / import）时自动把「已做改动」「死路」沉淀进库并更新任务卡；任务结束（clear）把任务卡记为已结束。新会话（还没写自己便签时）系统提示自动带本项目往期任务的小便签标题索引（排除当前会话）。本工具只读。',
+              ].join('\n')
+            }
+            if (action === 'search') {
+              const query = String((args && args.query) || '').trim()
+              if (!query) return 'search 需要 query 参数（关键词）。'
+              const results = libraryStore.search({ query, kind, project, limit })
+              if (results.length === 0) {
+                return `分类库里没有匹配「${query}」的条目${kind ? `（${KIND_LABEL[kind]}）` : ''}${project ? `（项目 ${project}）` : ''}。换关键词试试，或用 list 看最近条目。`
+              }
+              return [
+                `分类库搜索「${query}」${kind ? `（${KIND_LABEL[kind]}）` : ''}${project ? `（项目 ${project}）` : ''}：命中 ${results.length} 条（按相关度）`,
+                ...results.map((entry) => formatEntry(entry)),
+              ].join('\n')
+            }
+            if (action === 'list') {
+              const results = libraryStore.list({ kind, project, limit })
+              if (results.length === 0) return '分类库还没有条目。写便签（handoff_note write）后会自动沉淀「已做改动」与「死路」。'
+              return [
+                `分类库最近 ${results.length} 条${kind ? `（${KIND_LABEL[kind]}）` : ''}${project ? `（项目 ${project}）` : ''}：`,
+                ...results.map((entry) => formatEntry(entry)),
+              ].join('\n')
+            }
+            return `未知 action：${action}。可用：search / list / stats。`
+          } catch (error) {
+            return `查分类库失败：${error && error.message ? error.message : error}`
+          }
+        },
+      })
+      if (typeof disposeLib === 'function') disposers.add(disposeLib)
+      log.info('分类库工具已注册：handoff_library（库文件 ' + libraryFile + '）')
+    } catch (error) {
+      log.warn('注册分类库工具失败：', error?.message || error)
+    }
   }
 
   // --- 2. /handoff 命令 ----------------------------------------------------
